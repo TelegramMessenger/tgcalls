@@ -227,6 +227,8 @@ typedef NS_ENUM(int32_t, OngoingCallDataSavingWebrtc) {
 
 @end
 
+typedef void (^CallCaptionAudioSink)(uint32_t ssrc, NSData * _Nonnull monoFloatPCM);
+
 @interface OngoingCallThreadLocalContextWebrtc : NSObject
 
 + (void)setupLoggingFunction:(void (* _Nullable)(NSString * _Nullable))loggingFunction;
@@ -236,6 +238,8 @@ typedef NS_ENUM(int32_t, OngoingCallDataSavingWebrtc) {
 
 @property (nonatomic, copy) void (^ _Nullable stateChanged)(OngoingCallStateWebrtc, OngoingCallVideoStateWebrtc, OngoingCallRemoteVideoStateWebrtc, OngoingCallRemoteAudioStateWebrtc, OngoingCallRemoteBatteryLevelWebrtc, float);
 @property (nonatomic, copy) void (^ _Nullable signalBarsChanged)(int32_t);
+
+- (void)setCaptionAudioSink:(CallCaptionAudioSink _Nullable)sink;
 @property (nonatomic, copy) void (^ _Nullable audioLevelUpdated)(float);
 
 - (instancetype _Nonnull)initWithVersion:(NSString * _Nonnull)version queue:(id<OngoingCallThreadLocalContextQueueWebrtc> _Nonnull)queue proxy:(VoipProxyServerWebrtc * _Nullable)proxy networkType:(OngoingCallNetworkTypeWebrtc)networkType dataSaving:(OngoingCallDataSavingWebrtc)dataSaving derivedState:(NSData * _Nonnull)derivedState key:(NSData * _Nonnull)key isOutgoing:(bool)isOutgoing connections:(NSArray<OngoingCallConnectionDescriptionWebrtc *> * _Nonnull)connections maxLayer:(int32_t)maxLayer allowP2P:(BOOL)allowP2P allowTCP:(BOOL)allowTCP enableStunMarking:(BOOL)enableStunMarking logPath:(NSString * _Nonnull)logPath statsLogPath:(NSString * _Nonnull)statsLogPath sendSignalingData:(void (^ _Nonnull)(NSData * _Nonnull))sendSignalingData videoCapturer:(OngoingCallThreadLocalContextVideoCapturer * _Nullable)videoCapturer preferredVideoCodec:(NSString * _Nullable)preferredVideoCodec inputDeviceId: (NSString * _Nonnull)inputDeviceId outputDeviceId: (NSString * _Nonnull)outputDeviceId;
@@ -268,8 +272,6 @@ typedef NS_ENUM(int32_t, OngoingCallDataSavingWebrtc) {
 
 typedef struct {
     bool isConnected;
-    bool isTransitioningFromBroadcastToRtc;
-    bool isBroadcast;
 } GroupCallNetworkState;
 
 typedef NS_ENUM(int32_t, OngoingGroupCallMediaChannelType) {
@@ -290,12 +292,6 @@ typedef NS_ENUM(int32_t, OngoingGroupCallMediaChannelType) {
 
 @end
 
-@protocol OngoingGroupCallBroadcastPartTask <NSObject>
-
-- (void)cancel;
-
-@end
-
 @protocol OngoingGroupCallMediaChannelDescriptionTask <NSObject>
 
 - (void)cancel;
@@ -304,14 +300,7 @@ typedef NS_ENUM(int32_t, OngoingGroupCallMediaChannelType) {
 
 typedef NS_ENUM(int32_t, OngoingCallConnectionMode) {
     OngoingCallConnectionModeNone,
-    OngoingCallConnectionModeRtc,
-    OngoingCallConnectionModeBroadcast
-};
-
-typedef NS_ENUM(int32_t, OngoingGroupCallBroadcastPartStatus) {
-    OngoingGroupCallBroadcastPartStatusSuccess,
-    OngoingGroupCallBroadcastPartStatusNotReady,
-    OngoingGroupCallBroadcastPartStatusResyncNeeded
+    OngoingCallConnectionModeRtc
 };
 
 typedef NS_ENUM(int32_t, OngoingGroupCallVideoContentType) {
@@ -319,17 +308,6 @@ typedef NS_ENUM(int32_t, OngoingGroupCallVideoContentType) {
     OngoingGroupCallVideoContentTypeGeneric,
     OngoingGroupCallVideoContentTypeScreencast,
 };
-
-@interface OngoingGroupCallBroadcastPart : NSObject
-
-@property (nonatomic, readonly) int64_t timestampMilliseconds;
-@property (nonatomic, readonly) double responseTimestamp;
-@property (nonatomic, readonly) OngoingGroupCallBroadcastPartStatus status;
-@property (nonatomic, strong, readonly) NSData * _Nonnull oggData;
-
-- (instancetype _Nonnull)initWithTimestampMilliseconds:(int64_t)timestampMilliseconds responseTimestamp:(double)responseTimestamp status:(OngoingGroupCallBroadcastPartStatus)status oggData:(NSData * _Nonnull)oggData;
-
-@end
 
 typedef NS_ENUM(int32_t, OngoingGroupCallRequestedVideoQuality) {
     OngoingGroupCallRequestedVideoQualityThumbnail,
@@ -377,9 +355,16 @@ typedef NS_ENUM(int32_t, OngoingGroupCallRequestedVideoQuality) {
 
 @end
 
+#include <TgVoipWebrtc/BroadcastAudioCoreC.h>
+#include <TgVoipWebrtc/BroadcastMediaC.h>
+
 @interface GroupCallThreadLocalContext : NSObject
 
+@property (nonatomic, readonly) BroadcastAudioCoreRef _Nonnull broadcastAudioCore;
+
 @property (nonatomic, copy) void (^ _Nullable signalBarsChanged)(int32_t);
+
+- (void)setCaptionAudioSink:(CallCaptionAudioSink _Nullable)sink;
 
 - (instancetype _Nonnull)initWithQueue:(id<OngoingCallThreadLocalContextQueueWebrtc> _Nonnull)queue
     networkStateUpdated:(void (^ _Nonnull)(GroupCallNetworkState))networkStateUpdated
@@ -389,9 +374,6 @@ typedef NS_ENUM(int32_t, OngoingGroupCallRequestedVideoQuality) {
     outputDeviceId:(NSString * _Nonnull)outputDeviceId
     videoCapturer:(OngoingCallThreadLocalContextVideoCapturer * _Nullable)videoCapturer
     requestMediaChannelDescriptions:(id<OngoingGroupCallMediaChannelDescriptionTask> _Nonnull (^ _Nonnull)(NSArray<NSNumber *> * _Nonnull, void (^ _Nonnull)(NSArray<OngoingGroupCallMediaChannelDescription *> * _Nonnull)))requestMediaChannelDescriptions
-    requestCurrentTime:(id<OngoingGroupCallBroadcastPartTask> _Nonnull (^ _Nonnull)(void (^ _Nonnull)(int64_t)))requestAudioBroadcastPart
-    requestAudioBroadcastPart:(id<OngoingGroupCallBroadcastPartTask> _Nonnull (^ _Nonnull)(int64_t, int64_t, void (^ _Nonnull)(OngoingGroupCallBroadcastPart * _Nullable)))requestAudioBroadcastPart
-    requestVideoBroadcastPart:(id<OngoingGroupCallBroadcastPartTask> _Nonnull (^ _Nonnull)(int64_t, int64_t, int32_t, OngoingGroupCallRequestedVideoQuality, void (^ _Nonnull)(OngoingGroupCallBroadcastPart * _Nullable)))requestVideoBroadcastPart
     outgoingAudioBitrateKbit:(int32_t)outgoingAudioBitrateKbit
     videoContentType:(OngoingGroupCallVideoContentType)videoContentType
     enableNoiseSuppression:(bool)enableNoiseSuppression
@@ -410,7 +392,7 @@ typedef NS_ENUM(int32_t, OngoingGroupCallRequestedVideoQuality) {
 
 - (void)setTone:(CallAudioTone * _Nullable)tone;
 
-- (void)setConnectionMode:(OngoingCallConnectionMode)connectionMode keepBroadcastConnectedIfWasEnabled:(bool)keepBroadcastConnectedIfWasEnabled isUnifiedBroadcast:(bool)isUnifiedBroadcast;
+- (void)setConnectionMode:(OngoingCallConnectionMode)connectionMode;
 
 - (void)emitJoinPayload:(void (^ _Nonnull)(NSString * _Nonnull, uint32_t))completion;
 - (void)setJoinResponsePayload:(NSString * _Nonnull)payload;

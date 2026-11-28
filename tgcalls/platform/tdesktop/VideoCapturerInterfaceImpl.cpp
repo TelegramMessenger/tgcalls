@@ -12,20 +12,24 @@
 namespace tgcalls {
 namespace {
 
-std::shared_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> GetSink(
-	const rtc::scoped_refptr<
+VideoCapturerTrackSource *GetInternalSource(
+	const webrtc::scoped_refptr<
 		webrtc::VideoTrackSourceInterface> &nativeSource) {
 	const auto proxy = static_cast<webrtc::VideoTrackSourceProxy*>(
 		nativeSource.get());
-	const auto internal = static_cast<VideoCapturerTrackSource*>(
-		proxy->internal());
-	return internal->sink();
+	return static_cast<VideoCapturerTrackSource*>(proxy->internal());
+}
+
+std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> GetSink(
+	const webrtc::scoped_refptr<
+		webrtc::VideoTrackSourceInterface> &nativeSource) {
+	return GetInternalSource(nativeSource)->sink();
 }
 
 } // namespace
 
 VideoCapturerInterfaceImpl::VideoCapturerInterfaceImpl(
-	rtc::scoped_refptr<webrtc::VideoTrackSourceInterface> source,
+	webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> source,
 	std::string deviceId,
 	std::function<void(VideoState)> stateUpdated,
 	std::shared_ptr<PlatformContext> platformContext,
@@ -41,6 +45,8 @@ VideoCapturerInterfaceImpl::VideoCapturerInterfaceImpl(
 		_screenCapturer = std::make_unique<UwpScreenCapturer>(_sink, uwpContext->item);
 		_screenCapturer->setState(VideoState::Active);
 		outResolution = _screenCapturer->resolution();
+
+		GetInternalSource(source)->SetSourceConstraints(_screenCapturer->maxFps());
 	}
 	else
 #else
@@ -99,7 +105,7 @@ void VideoCapturerInterfaceImpl::setPreferredCaptureAspectRatio(
 }
 
 void VideoCapturerInterfaceImpl::setUncroppedOutput(
-		std::shared_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> sink) {
+		std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink) {
 	if (_uncroppedSink != nullptr) {
 		_source->RemoveSink(_uncroppedSink.get());
 	}
@@ -107,7 +113,7 @@ void VideoCapturerInterfaceImpl::setUncroppedOutput(
 	if (_uncroppedSink != nullptr) {
 		_source->AddOrUpdateSink(
 			_uncroppedSink.get(),
-			rtc::VideoSinkWants());
+			webrtc::VideoSinkWants());
 	}
 }
 

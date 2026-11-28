@@ -10,8 +10,7 @@
 
 #include "tgcalls_audio_device_module_ios.h"
 
-#include "api/task_queue/default_task_queue_factory.h"
-#include "modules/audio_device/audio_device_config.h"
+#include "api/environment/environment_factory.h"
 #include "modules/audio_device/audio_device_generic.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
@@ -41,14 +40,7 @@
 namespace webrtc {
 
 webrtc::scoped_refptr<AudioDeviceModule> CreateAudioDeviceModule(bool bypass_voice_processing) {
-    return rtc::make_ref_counted<webrtc::tgcalls_ios_adm::AudioDeviceModuleIOS>(bypass_voice_processing, false, false, 1);
-}
-
-webrtc::scoped_refptr<AudioDeviceModule> AudioDeviceModule::Create(
-    AudioLayer audio_layer,
-    TaskQueueFactory* task_queue_factory) {
-  RTC_DLOG(LS_INFO) << __FUNCTION__;
-    return CreateAudioDeviceModule(false);
+    return webrtc::make_ref_counted<webrtc::tgcalls_ios_adm::AudioDeviceModuleIOS>(bypass_voice_processing, false, false, 1);
 }
 
 }
@@ -61,7 +53,7 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
       disable_recording_(disable_recording),
       enableSystemMute_(enableSystemMute),
       numChannels_(numChannels),
-      task_queue_factory_(CreateDefaultTaskQueueFactory()) {
+      env_(CreateEnvironment()) {
   RTC_LOG(LS_INFO) << "current platform is IOS";
   RTC_LOG(LS_INFO) << "iPhone Audio APIs will be utilized.";
 }
@@ -91,7 +83,7 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
     if (initialized_)
       return 0;
 
-    audio_device_buffer_.reset(new webrtc::AudioDeviceBuffer(task_queue_factory_.get()));
+    audio_device_buffer_.reset(new webrtc::AudioDeviceBuffer(env_));
     audio_device_.reset(new tgcalls_ios_adm::AudioDeviceIOS(bypass_voice_processing_, disable_recording_, enableSystemMute_, numChannels_));
     RTC_CHECK(audio_device_);
       
@@ -110,10 +102,12 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
       return -1;
     }
     initialized_ = true;
+    internalIsPlaying_ = false;
+    audioBufferPlayoutStarted_ = false;
+    audioBufferRecordingStarted_ = false;
       
-    if (pendingAudioTone_) {
-      audio_device_->setTone(pendingAudioTone_);
-      pendingAudioTone_ = nullptr;
+    if (lastTone_) {
+      audio_device_->setTone(lastTone_);
     }
     return 0;
   }
@@ -122,10 +116,17 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
     RTC_DLOG(LS_INFO) << __FUNCTION__;
     if (!initialized_)
       return 0;
+    // Stop through the module-level methods first so the audio device buffer's
+    // playout/recording state is unwound together with the device's.
+    StopPlayout();
+    StopRecording();
     if (audio_device_->Terminate() == -1) {
       return -1;
     }
     initialized_ = false;
+    internalIsPlaying_ = false;
+    audioBufferPlayoutStarted_ = false;
+    audioBufferRecordingStarted_ = false;
     return 0;
   }
 
@@ -575,6 +576,15 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
     RTC_DLOG(LS_INFO) << "output: " << result;
     RTC_HISTOGRAM_BOOLEAN("WebRTC.Audio.StartPlayoutSuccess",
                           static_cast<int>(result == 0));
+    if (result != 0) {
+      // Unwind the buffer so Playing() stays false and a retry starts clean.
+      // Reporting Playing() == true after a failed AudioOutputUnitStart made
+      // every later start attempt skip the device.
+      audio_device_buffer_.get()->StopPlayout();
+      audio_device_->setIsBufferPlaying(false);
+      audioBufferPlayoutStarted_ = false;
+      return result;
+    }
     internalIsPlaying_ = true;
     return result;
   }
@@ -588,6 +598,7 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
       audioBufferPlayoutStarted_ = false;
       audio_device_->setIsBufferPlaying(false);
     }
+    internalIsPlaying_ = false;
     RTC_DLOG(LS_INFO) << "output: " << result;
     RTC_HISTOGRAM_BOOLEAN("WebRTC.Audio.StopPlayoutSuccess",
                           static_cast<int>(result == 0));
@@ -631,6 +642,12 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
     RTC_DLOG(LS_INFO) << "output: " << result;
     RTC_HISTOGRAM_BOOLEAN("WebRTC.Audio.StartRecordingSuccess",
                           static_cast<int>(result == 0));
+    if (result != 0) {
+      // Same unwinding as StartPlayout: leave no half-started buffer behind.
+      audio_device_buffer_.get()->StopRecording();
+      audio_device_->setIsBufferRecording(false);
+      audioBufferRecordingStarted_ = false;
+    }
     return result;
   }
 
@@ -728,10 +745,9 @@ AudioDeviceModuleIOS::AudioDeviceModuleIOS(bool bypass_voice_processing, bool di
   }
 
   void AudioDeviceModuleIOS::setTone(std::shared_ptr<tgcalls::CallAudioTone> tone) {
+    lastTone_ = tone;
     if (audio_device_) {
       audio_device_->setTone(tone);
-    } else {
-      pendingAudioTone_ = tone;
     }
   }
 

@@ -3,6 +3,7 @@
 
 #include "VideoCaptureInterface.h"
 #include <memory>
+#include <functional>
 #include "ThreadLocalObject.h"
 #include "api/media_stream_interface.h"
 #include "platform/PlatformInterface.h"
@@ -21,7 +22,7 @@ public:
     void withNativeImplementation(std::function<void(void *)> completion);
 	void setState(VideoState state);
     void setPreferredAspectRatio(float aspectRatio);
-	void setOutput(std::shared_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> sink);
+	void setOutput(std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink);
 	void setStateUpdated(std::function<void(VideoState)> stateUpdated);
     void setRotationUpdated(std::function<void(int)> rotationUpdated);
     void setOnFatalError(std::function<void()> error);
@@ -35,7 +36,7 @@ private:
     void updateAspectRateAdaptation();
 
     webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> _videoSource;
-	std::weak_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> _currentUncroppedSink;
+	std::weak_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> _currentUncroppedSink;
 	std::shared_ptr<PlatformContext> _platformContext;
     std::pair<int, int> _videoCapturerResolution;
 	std::unique_ptr<VideoCapturerInterface> _videoCapturer;
@@ -59,7 +60,7 @@ public:
     void withNativeImplementation(std::function<void(void *)> completion) override;
 	void setState(VideoState state) override;
     void setPreferredAspectRatio(float aspectRatio) override;
-	void setOutput(std::shared_ptr<rtc::VideoSinkInterface<webrtc::VideoFrame>> sink) override;
+	void setOutput(std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink) override;
     void setOnFatalError(std::function<void()> error) override;
     void setOnPause(std::function<void(bool)> pause) override;
     void setOnIsActiveUpdated(std::function<void(bool)> onIsActiveUpdated) override;
@@ -70,6 +71,14 @@ private:
 	ThreadLocalObject<VideoCaptureInterfaceObject> _impl;
 
 };
+
+// Adapts the app-facing VideoCaptureInterface (what the platform wrappers hand
+// the group engines, both at construction and via setVideoCapture) to the
+// engines' internal "get me the track source" contract. The returned getter
+// must be called on the media thread, where the capture object lives. Shared
+// by GroupInstanceCustomImpl and GroupInstanceReferenceImpl so that the two
+// engines cannot drift apart on how a camera reaches the encoder.
+std::function<webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>()> videoCaptureToGetVideoSource(std::shared_ptr<VideoCaptureInterface> videoCapture);
 
 } // namespace tgcalls
 
