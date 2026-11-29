@@ -175,15 +175,15 @@ private:
 
 class GRCreateSDPObserver : public webrtc::CreateSessionDescriptionObserver {
 public:
-    GRCreateSDPObserver(std::function<void(webrtc::SessionDescriptionInterface*)> onSuccess,
+    GRCreateSDPObserver(std::function<void(std::unique_ptr<webrtc::SessionDescriptionInterface>)> onSuccess,
                         std::function<void(webrtc::RTCError)> onFailure)
         : _onSuccess(std::move(onSuccess)), _onFailure(std::move(onFailure)) {}
 
-    void OnSuccess(webrtc::SessionDescriptionInterface* desc) override { _onSuccess(desc); }
+    void OnSuccess(webrtc::SessionDescriptionInterface* desc) override { _onSuccess(std::unique_ptr<webrtc::SessionDescriptionInterface>(desc)); }
     void OnFailure(webrtc::RTCError error) override { _onFailure(std::move(error)); }
 
 private:
-    std::function<void(webrtc::SessionDescriptionInterface*)> _onSuccess;
+    std::function<void(std::unique_ptr<webrtc::SessionDescriptionInterface>)> _onSuccess;
     std::function<void(webrtc::RTCError)> _onFailure;
 };
 
@@ -558,21 +558,25 @@ public:
         , _dredReceiveEnabled(groupDredReceiveEnabled(descriptor.dredReceiveEnabled,
                                                       groupOpusDnnWeightsUsable(descriptor.opusDnnWeights)))
         , _opusDnnWeights(descriptor.opusDnnWeights)
+#ifdef WEBRTC_IOS
         , _disableAudioInput(descriptor.disableAudioInput)
         , _enableSystemMute(descriptor.ios_enableSystemMute)
+#endif
         , _videoContentType(descriptor.videoContentType)
         , _iosInAppScreencast(descriptor.iosInAppScreencast && descriptor.videoContentType != VideoContentType::None)
         , _allowAv1ScreencastSending(descriptor.allowAv1ScreencastSending)
         , _av1ScreencastLayers(descriptor.av1ScreencastLayers)
+#if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
         , _av1TestEncoderFails(descriptor.av1TestEncoderFails)
+#endif
         , _videoCodecPreferences(std::move(descriptor.videoCodecPreferences))
         , _getVideoSource(std::move(descriptor.getVideoSource))
         , _dataChannelMessageReceived(std::move(descriptor.dataChannelMessageReceived))
         , _minOutgoingVideoBitrateKbit(descriptor.minOutgoingVideoBitrateKbit)
+        , _userIds(std::make_shared<GRUserIdRegistry>())
         , _e2eEncryptDecrypt(std::move(descriptor.e2eEncryptDecrypt))
         , _onAudioFrame(std::move(descriptor.onAudioFrame))
         , _isConference(descriptor.isConference)
-        , _userIds(std::make_shared<GRUserIdRegistry>())
     {
         if (_e2eEncryptDecrypt) {
             _myAudioLevelAndSpeech = std::make_shared<AudioLevelAndSpeechHolder>();
@@ -863,11 +867,10 @@ public:
             auto threads = _threads;
             auto userIds = _userIds;
             const bool hasE2e = (bool)_e2eEncryptDecrypt;
-            const uint8_t opusPayloadType = kOpusPayloadType;
-            _peerConnectionObserver->onUnDemuxableRtpPacket = [tap, weak, threads, userIds, hasE2e, opusPayloadType](const webrtc::RtpPacketReceived &packet) {
+            _peerConnectionObserver->onUnDemuxableRtpPacket = [tap, weak, threads, userIds, hasE2e](const webrtc::RtpPacketReceived &packet) {
                 // Payload types are pinned in group calls (mungeVideoCodecsInOffer),
                 // so the audio stream is identifiable without parsing further.
-                if (packet.PayloadType() != opusPayloadType) {
+                if (packet.PayloadType() != kOpusPayloadType) {
                     return;
                 }
                 const uint32_t ssrc = packet.Ssrc();
@@ -1045,15 +1048,16 @@ public:
     }
 
     void emitJoinPayload(std::function<void(GroupJoinPayload const &)> completion) {
+        if (!_peerConnection) return;
         _joinCompletion = std::move(completion);
 
         // Create offer to get local SDP with ICE/DTLS params.
         auto observer = webrtc::make_ref_counted<GRCreateSDPObserver>(
             [weak = std::weak_ptr<GroupInstanceReferenceInternal>(shared_from_this())](
-                webrtc::SessionDescriptionInterface* desc) {
+                std::unique_ptr<webrtc::SessionDescriptionInterface> desc) {
                 auto strong = weak.lock();
                 if (!strong) return;
-                strong->_threads->getMediaThread()->PostTask([weak, ownedDesc = std::unique_ptr<webrtc::SessionDescriptionInterface>(desc->Clone())]() mutable {
+                strong->_threads->getMediaThread()->PostTask([weak, ownedDesc = std::move(desc)]() mutable {
                     if (auto s = weak.lock()) {
                         s->onLocalOfferCreated(std::move(ownedDesc));
                     }
@@ -1396,7 +1400,7 @@ public:
             if (payloadType.videoCodec.name == webrtc::kAv1CodecName) {
                 videoContent->AddCodec(payloadType.videoCodec);
                 if (payloadType.rtxCodec) {
-                    videoContent->AddCodec(payloadType.rtxCodec.value());
+                    videoContent->AddCodec(*payloadType.rtxCodec);
                 }
             }
         }
@@ -1457,7 +1461,7 @@ public:
             if (info.transceiver) {
                 auto mid = info.transceiver->mid();
                 if (mid.has_value()) {
-                    midToSsrc[mid.value()] = ssrc;
+                    midToSsrc[*mid] = ssrc;
                 }
             }
         }
@@ -1568,7 +1572,7 @@ public:
                 // Determine if this is our outgoing video or an incoming recvonly.
                 bool isOutgoing = (_outgoingVideoTransceiver &&
                                    _outgoingVideoTransceiver->mid().has_value() &&
-                                   _outgoingVideoTransceiver->mid().value() == mid);
+                                   *_outgoingVideoTransceiver->mid() == mid);
 
                 // H264 codec: PT 104 (primary). Our outgoing m-line answers with the profile it
                 // offered: an answer naming another H264 profile negotiates no H264 at all, and the
@@ -1656,7 +1660,7 @@ public:
                     // the SSRC groups signaled here.
                     for (const auto& [epId, ep] : _remoteVideoEndpoints) {
                         if (ep.transceiver && ep.transceiver->mid().has_value() &&
-                            ep.transceiver->mid().value() == mid) {
+                            *ep.transceiver->mid() == mid) {
 
                             webrtc::StreamParams stream;
                             stream.cname = "sfu-video";
@@ -2343,10 +2347,10 @@ private:
         // Create a new offer.
         auto observer = webrtc::make_ref_counted<GRCreateSDPObserver>(
             [weak = std::weak_ptr<GroupInstanceReferenceInternal>(shared_from_this())](
-                webrtc::SessionDescriptionInterface* desc) {
+                std::unique_ptr<webrtc::SessionDescriptionInterface> desc) {
                 auto strong = weak.lock();
                 if (!strong) return;
-                strong->_threads->getMediaThread()->PostTask([weak, ownedDesc = std::unique_ptr<webrtc::SessionDescriptionInterface>(desc->Clone())]() mutable {
+                strong->_threads->getMediaThread()->PostTask([weak, ownedDesc = std::move(desc)]() mutable {
                     if (auto s = weak.lock()) {
                         s->onRenegotiationOfferCreated(std::move(ownedDesc));
                     }
@@ -2787,7 +2791,7 @@ private:
         // Find which endpoint this transceiver belongs to and attach its proxy.
         for (const auto& [endpointId, ep] : _remoteVideoEndpoints) {
             if (ep.transceiver && ep.transceiver->mid().has_value() &&
-                ep.transceiver->mid().value() == mid) {
+                *ep.transceiver->mid() == mid) {
                 auto proxyIt = _videoSinkProxies.find(endpointId);
                 if (proxyIt != _videoSinkProxies.end()) {
                     attachVideoSinkProxy(endpointId, proxyIt->second);
@@ -2801,7 +2805,7 @@ private:
         for (const auto& stats : *report) {
             if (stats.type() != std::string("inbound-rtp")) continue;
             const auto& inbound = stats.cast_to<webrtc::RTCInboundRtpStreamStats>();
-            if (!inbound.kind.has_value() || inbound.kind.value() != "audio") continue;
+            if (!inbound.kind.has_value() || *inbound.kind != "audio") continue;
             RTC_LOG(LS_WARNING)
                 << "GroupRef stats:"
                 << " ssrc=" << inbound.ssrc.value_or(0)
@@ -3028,8 +3032,10 @@ private:
     int _dredFixedPacketLossPercent = 0;
     bool _dredReceiveEnabled = false;
     GroupOpusDnnWeights _opusDnnWeights;
+#ifdef WEBRTC_IOS
     bool _disableAudioInput = false;
     bool _enableSystemMute = false;
+#endif
 
     // Video configuration from descriptor.
     VideoContentType _videoContentType = VideoContentType::None;
@@ -3039,16 +3045,18 @@ private:
     // See GroupInstanceDescriptor::allowAv1ScreencastSending, av1ScreencastLayers, av1TestEncoderFails.
     bool _allowAv1ScreencastSending = false;
     GroupAv1ScreencastLayers _av1ScreencastLayers = GroupAv1ScreencastLayers::Every;
+#if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
     bool _av1TestEncoderFails = false;
+#endif
     // From the join response: the SFU's video payload types (whether it lists AV1) and, for an AV1 share, the
     // Dependency Descriptor's header extension ID (groupDependencyDescriptorExtensionId; 0: none, also without AV1).
     std::vector<GroupJoinPayloadVideoPayloadType> _serverVideoPayloadTypes;
     uint32_t _dependencyDescriptorId = 0;
+#if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
     // Whether the screen share sends AV1 (decideAv1Sending; false again after the AV1 encoder failed).
     bool _av1InUse = false;
     // The outgoing sender's encodings name their codecs (Top, setGroupAv1TopLayerCodecs).
     bool _av1TopLayerCodecsSet = false;
-#if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
     // The AV1 screen-share encoder factory's switch: set only for an in-app share with the Debug switch on.
     std::shared_ptr<Av1TopLayerSwitch> _av1TopLayer;
 #endif
