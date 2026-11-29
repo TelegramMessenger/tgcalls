@@ -782,17 +782,6 @@ public:
             return;
         }
 
-#if defined(WEBRTC_ANDROID) || defined(WEBRTC_WIN)
-        // Android and Windows hosts render the group broadcast over the call's playout (an ADM data observer), so playout must
-        // run before any RTP audio arrives, as CustomImpl starts it (setAudioOutputDevice at start). WebRTC itself
-        // starts playout only with a receive stream.
-        if (_audioDeviceModule && _videoContentType != VideoContentType::Screencast) {
-            _threads->getWorkerThread()->BlockingCall([adm = _audioDeviceModule]() {
-                SetAudioOutputDeviceById(adm.get(), "default");
-            });
-        }
-#endif
-
         // Allow loopback network interfaces (needed for localhost SFU).
         {
             webrtc::PeerConnectionFactoryInterface::Options factoryOptions;
@@ -908,6 +897,18 @@ public:
             return;
         }
         _peerConnection = pcOrError.value();
+
+#if defined(WEBRTC_ANDROID) || defined(WEBRTC_WIN)
+        // Android and Windows hosts render the group broadcast over the call's playout (an ADM data observer), so playout must
+        // run before any RTP audio arrives, as CustomImpl starts it (setAudioOutputDevice at start). WebRTC itself
+        // starts playout only with a receive stream. Not before the PeerConnection: creating it initializes the voice
+        // engine, which registers its audio transport on the ADM, and the ADM refuses that while playing.
+        if (_audioDeviceModule && _videoContentType != VideoContentType::Screencast) {
+            _threads->getWorkerThread()->BlockingCall([adm = _audioDeviceModule]() {
+                SetAudioOutputDeviceById(adm.get(), "default");
+            });
+        }
+#endif
 
         if (_iosInAppScreencast) {
             // CustomImpl's bitrate preferences for the in-app screen capture (adjustBitratePreferences):
