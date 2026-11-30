@@ -76,8 +76,8 @@ public:
     bool isActive() const;
     // Any number of ssrcs; applies to queued segments too. An unchanged volume costs nothing.
     void setVolume(uint32_t ssrc, float gain);
-    // Forgets every segment and play.
-    void reset();
+    // Forgets every segment and play. False when the command queue is full.
+    bool reset();
     // The levels since the last call, per ssrc.
     std::vector<Level> takeLevels();
     int64_t nowUs() const;

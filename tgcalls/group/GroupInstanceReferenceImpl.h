@@ -24,6 +24,7 @@ public:
     void stop(std::function<void()> completion) override;
 
     void setConnectionMode(GroupConnectionMode connectionMode) override;
+    void ensurePlayoutRunning() override;
 
     void emitJoinPayload(std::function<void(GroupJoinPayload const &)> completion) override;
     void setJoinResponsePayload(std::string const &payload) override;

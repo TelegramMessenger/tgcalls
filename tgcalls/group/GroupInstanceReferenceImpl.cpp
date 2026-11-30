@@ -58,6 +58,7 @@
 #include "group/GroupOpusDred.h"
 #include "group/GroupAudioCapturePostProcessor.h"
 #include "group/GroupExternalAudio.h"
+#include "group/GroupAudioFrameObserver.h"
 #include "group/GroupReferenceFieldTrials.h"
 #include "group/ScreencastSendParameters.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
@@ -547,6 +548,7 @@ public:
     GroupInstanceReferenceInternal(GroupInstanceDescriptor &&descriptor, std::shared_ptr<Threads> threads)
         : _threads(std::move(threads))
         , _networkStateUpdated(std::move(descriptor.networkStateUpdated))
+        , _rtcConnectivityUpdated(std::move(descriptor.rtcConnectivityUpdated))
         , _audioLevelsUpdated(std::move(descriptor.audioLevelsUpdated))
         , _createAudioDeviceModule(std::move(descriptor.createAudioDeviceModule))
         , _createWrappedAudioDeviceModule(std::move(descriptor.createWrappedAudioDeviceModule))
@@ -576,6 +578,8 @@ public:
         , _userIds(std::make_shared<GRUserIdRegistry>())
         , _e2eEncryptDecrypt(std::move(descriptor.e2eEncryptDecrypt))
         , _onAudioFrame(std::move(descriptor.onAudioFrame))
+        , _onPlayoutFrame(std::move(descriptor.onPlayoutFrame))
+        , _onCaptureFrame(std::move(descriptor.onCaptureFrame))
         , _isConference(descriptor.isConference)
     {
         if (_e2eEncryptDecrypt) {
@@ -635,8 +639,10 @@ public:
     // a screencast, to a FakeAudioDeviceModule recording the app audio
     // (`_externalAudioRecorder`, as CustomImpl; the iOS wrapper leaves both hooks
     // unset for a screencast so this branch is reached) and, ultimately, to the
-    // platform-default ADM. CustomImpl's AudioDeviceDataObserver branch has no
-    // counterpart here.
+    // platform-default ADM. The descriptor's frame hooks observe a module of this
+    // engine's own (withAudioFrameObserver, as CustomImpl's), never a host's shared
+    // device: neither its child, where that host attaches its own player, nor a
+    // fallback after it.
     webrtc::scoped_refptr<WrappedAudioDeviceModule> createAudioDeviceModule(webrtc::TaskQueueFactory *taskQueueFactory) {
         auto onMutedSpeechActivityDetected = _onMutedSpeechActivityDetected;
 #ifdef WEBRTC_IOS
@@ -662,8 +668,11 @@ public:
             if (!result) {
                 return nullptr;
             }
-            if (result->Init() == 0) {
-                return PlatformInterface::SharedInstance()->wrapAudioDeviceModule(result);
+            const auto module = _createWrappedAudioDeviceModule
+                ? result
+                : withAudioFrameObserver(result, _onPlayoutFrame, _onCaptureFrame);
+            if (module->Init() == 0) {
+                return PlatformInterface::SharedInstance()->wrapAudioDeviceModule(module);
             } else {
                 return nullptr;
             }
@@ -792,13 +801,13 @@ public:
         // 3. Create PeerConnection.
         _peerConnectionObserver = std::make_unique<GRPeerConnectionObserver>();
 
-        _peerConnectionObserver->onConnectionChange = [weak, threads = _threads](
+        // Called on the signaling thread, which is the media thread: handled before the observer returns, so a
+        // change is seen in the order of the mode changes queued around it (rtcConnectivityUpdated).
+        _peerConnectionObserver->onConnectionChange = [weak](
             webrtc::PeerConnectionInterface::IceConnectionState state) {
-            threads->getMediaThread()->PostTask([weak, state]() {
-                if (auto strong = weak.lock()) {
-                    strong->onIceConnectionChange(state);
-                }
-            });
+            if (auto strong = weak.lock()) {
+                strong->onIceConnectionChange(state);
+            }
         };
 
         _peerConnectionObserver->onTrack = [weak, threads = _threads](
@@ -1735,7 +1744,27 @@ public:
     }
 
     void setConnectionMode(GroupConnectionMode mode) {
-        // No-op: PeerConnection manages its own connection state.
+        // PeerConnection manages its own connection state; the mode scopes rtcConnectivityUpdated.
+        _connectionMode = mode;
+        updateRtcConnectivity();
+    }
+
+    // Only for a non-screencast main connection whose onPlayoutFrame observes this engine's own module
+    // (createAudioDeviceModule): start the selected output if it is not playing (WebRTC starts it only with a receive
+    // stream and AudioState stops it with the last one), keeping a running one as it is.
+    void ensurePlayoutRunning() {
+        if (!_onPlayoutFrame
+            || _createWrappedAudioDeviceModule
+            || _videoContentType == VideoContentType::Screencast
+            || !_audioDeviceModule
+            || !_peerConnection) {
+            return;
+        }
+        _threads->getWorkerThread()->BlockingCall([adm = _audioDeviceModule]() {
+            if (!adm->Playing() && adm->InitPlayout() == 0) {
+                adm->StartPlayout();
+            }
+        });
     }
 
     void setIsMuted(bool isMuted) {
@@ -2779,6 +2808,20 @@ private:
                 netState.connectionMode = GroupConnectionMode::GroupConnectionModeRtc;
                 _networkStateUpdated(netState);
             }
+            updateRtcConnectivity();
+        }
+    }
+
+    // CustomImpl's transport runs only in rtc; this PeerConnection outlives the modes, so its state counts only there.
+    void updateRtcConnectivity() {
+        const auto connected = _isConnected && (_connectionMode == GroupConnectionMode::GroupConnectionModeRtc);
+        if (_isRtcConnected == connected) {
+            return;
+        }
+        _isRtcConnected = connected;
+        RTC_LOG(LS_INFO) << "GroupRef: rtc connectivity " << connected;
+        if (_rtcConnectivityUpdated) {
+            _rtcConnectivityUpdated(connected);
         }
     }
 
@@ -3023,6 +3066,7 @@ private:
 
     // Callbacks from descriptor.
     std::function<void(GroupNetworkState)> _networkStateUpdated;
+    std::function<void(bool)> _rtcConnectivityUpdated;
     std::function<void(GroupLevelsUpdate const &)> _audioLevelsUpdated;
     std::function<webrtc::scoped_refptr<webrtc::AudioDeviceModule>(webrtc::TaskQueueFactory*)> _createAudioDeviceModule;
     std::function<webrtc::scoped_refptr<WrappedAudioDeviceModule>(webrtc::TaskQueueFactory*)> _createWrappedAudioDeviceModule;
@@ -3123,6 +3167,8 @@ private:
     bool _isMuted = true;
     GroupEncryptDecryptFunction _e2eEncryptDecrypt;
     std::function<void(uint32_t, const AudioFrame &)> _onAudioFrame;
+    std::function<void(int16_t *, size_t, size_t, uint32_t)> _onPlayoutFrame;
+    std::function<void(const int16_t *, size_t, size_t, uint32_t)> _onCaptureFrame;
     // A conference sends its camera as one layer, as CustomImpl does.
     bool _isConference = false;
     std::map<int32_t, FrameTransformerPayloadType> _payloadTypeMapping;
@@ -3167,6 +3213,10 @@ private:
 
     // State.
     bool _isConnected = false;
+    // The app's mode (setConnectionMode) and whether rtc is ready in it (rtcConnectivityUpdated); like _isConnected,
+    // only on the media thread.
+    GroupConnectionMode _connectionMode = GroupConnectionMode::GroupConnectionModeNone;
+    bool _isRtcConnected = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -3216,6 +3266,12 @@ void GroupInstanceReferenceImpl::stop(std::function<void()> completion) {
 void GroupInstanceReferenceImpl::setConnectionMode(GroupConnectionMode mode) {
     _internal->perform([mode](GroupInstanceReferenceInternal *unwrapped) {
         unwrapped->setConnectionMode(mode);
+    });
+}
+
+void GroupInstanceReferenceImpl::ensurePlayoutRunning() {
+    _internal->perform([](GroupInstanceReferenceInternal *unwrapped) {
+        unwrapped->ensurePlayoutRunning();
     });
 }
 

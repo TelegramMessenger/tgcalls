@@ -123,10 +123,12 @@ public:
     std::atomic<uint32_t> _captionGeneration{0};
 
     bool render(int16_t *samples, size_t frames, size_t channels, uint32_t sampleRate) {
+        // Read before the drain: an activation seen here comes with every command queued before it (a reset).
+        const bool active = _active.load(std::memory_order_acquire);
         // Taken even while inactive, so the control thread's commands (the app sets volumes on every participant
         // update) never fill the queue while the call's own playout is heard.
         drainCommands();
-        if (!_active.load(std::memory_order_acquire)) {
+        if (!active) {
             return false;
         }
         if (channels == 0 || channels > kMaxDeviceChannels || sampleRate == 0 || sampleRate % 100 != 0 || frames != sampleRate / 100) {
@@ -469,11 +471,15 @@ float Core::volume(uint32_t ssrc) const {
 }
 
 // The control thread keeps every ssrc's volume (the engine's map was unbounded too) and stamps it into each segment;
-// a change also rewrites the segments already queued. The app sets every participant's volume on every update, so an
-// unchanged one queues nothing.
+// a change also rewrites the segments already queued, and with none queued it queues nothing, so a new core's first
+// plays find room. The app sets every participant's volume on every update, so an unchanged one queues nothing.
 void Core::setVolume(uint32_t ssrc, float gain) {
     collect();
     if (volume(ssrc) == gain) {
+        return;
+    }
+    _volumes[ssrc] = gain;
+    if (_segmentsInFlight == 0) {
         return;
     }
     Command command;
@@ -481,20 +487,20 @@ void Core::setVolume(uint32_t ssrc, float gain) {
     command.ssrc = ssrc;
     command.gain = gain;
     if (!_device->_commands.push(command)) {
-        // Not recorded either, so the app's next update tries again.
-        RTC_LOG(LS_WARNING) << "broadcast audio: command queue full, volume for " << ssrc << " dropped";
-        return;
+        // Later segments are stamped with it still; only the ones already queued keep their old volume.
+        RTC_LOG(LS_WARNING) << "broadcast audio: command queue full, volume for " << ssrc << " not applied to queued segments";
     }
-    _volumes[ssrc] = gain;
 }
 
-void Core::reset() {
+bool Core::reset() {
     collect();
     Command command;
     command.type = Command::Type::reset;
     if (!_device->_commands.push(command)) {
         RTC_LOG(LS_WARNING) << "broadcast audio: command queue full, reset dropped";
+        return false;
     }
+    return true;
 }
 
 // The RTP path's rule for a report window: the maximum level, voice if any update had it; reported × 2, as the engine

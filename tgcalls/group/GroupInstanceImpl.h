@@ -187,6 +187,11 @@ struct GroupInstanceDescriptor {
     bool isConference{false};
     std::function<void(int16_t *, size_t, size_t, uint32_t)> onPlayoutFrame;
     std::function<void(const int16_t *, size_t, size_t, uint32_t)> onCaptureFrame;
+    // Every change of whether the transport rtc sends on is ready (ICE and DTLS writable), on the media thread:
+    // CustomImpl's network manager (it runs in rtc; a change in flight still arrives in none), and the reference
+    // engine's PeerConnection counted only in rtc (entering rtc on a ready one reports true at once, leaving rtc
+    // reports false). A broadcast player hands over to RTC at it; networkStateUpdated hides CustomImpl's changes in none.
+    std::function<void(bool)> rtcConnectivityUpdated;
 };
 
 template <typename T>
@@ -202,6 +207,10 @@ public:
     virtual void stop(std::function<void()> completion) = 0;
 
     virtual void setConnectionMode(GroupConnectionMode connectionMode) = 0;
+    // A host about to play a broadcast through onPlayoutFrame: start the call's own output if it is not playing,
+    // keeping a running one. CustomImpl plays from its start.
+    virtual void ensurePlayoutRunning() {
+    }
 
     virtual void emitJoinPayload(std::function<void(GroupJoinPayload const &)> completion) = 0;
     virtual void setJoinResponsePayload(std::string const &payload) = 0;

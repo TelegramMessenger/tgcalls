@@ -21,6 +21,7 @@
 #include "av1/Av1TopLayerFactory.h"
 #endif
 #include "group/GroupExternalAudio.h"
+#include "group/GroupAudioFrameObserver.h"
 
 #include "api/audio_codecs/audio_decoder_factory_template.h"
 #include "api/audio_codecs/audio_encoder_factory_template.h"
@@ -38,7 +39,6 @@
 #include "media/base/rtp_utils.h"
 #include "api/call/audio_sink.h"
 #include "modules/audio_processing/audio_buffer.h"
-#include "modules/audio_device/include/audio_device_data_observer.h"
 #include "absl/strings/match.h"
 #include "rtc_base/strings/string_builder.h"
 #include "rtc_base/time_utils.h"
@@ -916,52 +916,6 @@ private:
 
 };
 
-// Hands every 10 ms playout frame to GroupInstanceDescriptor::onPlayoutFrame,
-// which may mix into it in place: Telegram-Mac's app-side broadcast player
-// renders through it. Attached when the descriptor sets a frame hook; iOS
-// attaches its player below the shared audio device instead and never sets it.
-class AudioDeviceFrameObserver : public webrtc::AudioDeviceDataObserver {
-public:
-    AudioDeviceFrameObserver(
-        std::function<void(int16_t *, size_t, size_t, uint32_t)> onPlayoutFrame,
-        std::function<void(const int16_t *, size_t, size_t, uint32_t)> onCaptureFrame
-    ) :
-    _onPlayoutFrame(std::move(onPlayoutFrame)),
-    _onCaptureFrame(std::move(onCaptureFrame)) {
-    }
-
-    virtual void OnCaptureData(const void* audio_samples,
-                               const size_t num_samples,
-                               const size_t bytes_per_sample,
-                               const size_t num_channels,
-                               const uint32_t samples_per_sec) override {
-        if (_onCaptureFrame && bytes_per_sample == num_channels * sizeof(int16_t)) {
-            _onCaptureFrame(static_cast<const int16_t *>(audio_samples), num_samples, num_channels, samples_per_sec);
-        }
-    }
-
-    virtual void OnRenderData(const void* audio_samples,
-                              const size_t num_samples,
-                              const size_t bytes_per_sample,
-                              const size_t num_channels,
-                              const uint32_t samples_per_sec) override {
-        if (!_onPlayoutFrame || bytes_per_sample != num_channels * sizeof(int16_t)) {
-            return;
-        }
-        if (samples_per_sec % 100 != 0) {
-            return;
-        }
-        if (num_samples != samples_per_sec / 100) {
-            return;
-        }
-        _onPlayoutFrame((int16_t *)audio_samples, num_samples, num_channels, samples_per_sec);
-    }
-
-private:
-    const std::function<void(int16_t *, size_t, size_t, uint32_t)> _onPlayoutFrame;
-    const std::function<void(const int16_t *, size_t, size_t, uint32_t)> _onCaptureFrame;
-};
-
 class CustomNetEqFactory: public webrtc::NetEqFactory {
 public:
     virtual ~CustomNetEqFactory() = default;
@@ -1050,6 +1004,7 @@ public:
     _threads(std::move(threads)),
     _statsLogPath(descriptor.statsLogPath),
     _networkStateUpdated(descriptor.networkStateUpdated),
+    _rtcConnectivityUpdated(std::move(descriptor.rtcConnectivityUpdated)),
     _signalBarsUpdated(descriptor.signalBarsUpdated),
     _audioLevelsUpdated(descriptor.audioLevelsUpdated),
     _activitiesUpdated(descriptor.ssrcActivityUpdated),
@@ -2450,6 +2405,10 @@ public:
 
         RTC_LOG(LS_INFO) << formatTimestampMillis(webrtc::TimeMillis()) << ": " << "setIsRtcConnected: " << _isRtcConnected;
 
+        if (_rtcConnectivityUpdated) {
+            _rtcConnectivityUpdated(_isRtcConnected);
+        }
+
         updateIsConnected();
     }
 
@@ -3462,14 +3421,6 @@ public:
 private:
     webrtc::scoped_refptr<WrappedAudioDeviceModule> createAudioDeviceModule() {
         auto onMutedSpeechActivityDetected = _onMutedSpeechActivityDetected;
-        const auto withFrameObserver = [&](webrtc::scoped_refptr<webrtc::AudioDeviceModule> module) -> webrtc::scoped_refptr<webrtc::AudioDeviceModule> {
-            if (!_onPlayoutFrame && !_onCaptureFrame) {
-                return module;
-            }
-            return webrtc::CreateAudioDeviceWithDataObserver(
-                module, std::make_unique<AudioDeviceFrameObserver>(_onPlayoutFrame, _onCaptureFrame)
-            );
-        };
 #ifdef WEBRTC_IOS
         bool disableRecording = _disableAudioInput;
         bool enableSystemMute = _enableSystemMute;
@@ -3494,7 +3445,7 @@ private:
                 return nullptr;
             }
 
-            const auto module = withFrameObserver(result);
+            const auto module = withAudioFrameObserver(result, _onPlayoutFrame, _onCaptureFrame);
             if (module->Init() == 0) {
                 return PlatformInterface::SharedInstance()->wrapAudioDeviceModule(module);
             } else {
@@ -3504,7 +3455,7 @@ private:
         if (_createWrappedAudioDeviceModule) {
             auto result = _createWrappedAudioDeviceModule(&_webrtcEnvironment.task_queue_factory());
             if (result) {
-                return webrtc::make_ref_counted<DefaultWrappedAudioDeviceModule>(withFrameObserver(result));
+                return webrtc::make_ref_counted<DefaultWrappedAudioDeviceModule>(withAudioFrameObserver(result, _onPlayoutFrame, _onCaptureFrame));
             }
         }
         if (_createAudioDeviceModule) {
@@ -3527,6 +3478,7 @@ private:
 
     std::string _statsLogPath;
     std::function<void(GroupNetworkState)> _networkStateUpdated;
+    std::function<void(bool)> _rtcConnectivityUpdated;
     std::function<void(int)> _signalBarsUpdated;
     std::function<void(GroupLevelsUpdate const &)> _audioLevelsUpdated;
     std::function<void(GroupActivitiesUpdate const &)> _activitiesUpdated;
