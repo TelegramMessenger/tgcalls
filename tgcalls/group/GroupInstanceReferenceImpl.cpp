@@ -1845,8 +1845,9 @@ public:
         _isPollingAudioLevels = false;
         _isLoggingStats = false;
         _isScreencastEncodingCheckStopped = true;
-        if (_videoCapture) {
+        if (_videoCapture && _ownPreviewOutputSet) {
             _videoCapture->setOutput(nullptr);
+            _ownPreviewOutputSet = false;
         }
         detachAllVideoSinkProxies();
         if (_peerConnection) {
@@ -1865,8 +1866,9 @@ public:
         }
     }
     void setVideoCapture(std::shared_ptr<VideoCaptureInterface> videoCapture) {
-        if (_videoCapture && _videoCapture != videoCapture) {
+        if (_videoCapture && _videoCapture != videoCapture && _ownPreviewOutputSet) {
             _videoCapture->setOutput(nullptr);
+            _ownPreviewOutputSet = false;
         }
         _videoCapture = std::move(videoCapture);
         setVideoSource(_videoCapture ? videoCaptureToGetVideoSource(_videoCapture) : nullptr);
@@ -2078,6 +2080,7 @@ public:
         auto it = _videoSinkProxies.find(_ownVideoEndpointId);
         if (it == _videoSinkProxies.end() || !it->second.proxy) return;
         _videoCapture->setOutput(it->second.proxy);
+        _ownPreviewOutputSet = true;
     }
 
     // The requested set minus our own endpoint: what may actually be asked of
@@ -3130,6 +3133,8 @@ private:
     // platform wrappers' path); _getVideoSource is derived from it. Also the
     // preview source for the app's own-endpoint sinks.
     std::shared_ptr<VideoCaptureInterface> _videoCapture;
+    // Its output is ours to clear only after updateOwnPreviewOutput() set it.
+    bool _ownPreviewOutputSet = false;
     // Our own video endpoint, from the join response. Empty until then.
     std::string _ownVideoEndpointId;
 
