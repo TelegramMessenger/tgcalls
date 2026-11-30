@@ -8,23 +8,26 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/common.h>
+#include <libavutil/intreadwrite.h>
 }
+
+#include <opus_multistream.h>
 
 #include <algorithm>
 #include <bitset>
-#include <cstring>
+#include <climits>
 #include <cstdint>
-#include <cmath>
 #include <optional>
 #include <set>
 #include <sstream>
 
 // A port of the engine's AudioStreamingPart, AudioStreamingPartInternal and AudioStreamingPartPersistentDecoder
-// (their test-only copy: Tests/EngineReference/), keeping their decisions so the output matches the engine's sample for sample. Differences:
-// a channel id the stream does not have reads as unmapped (the engine read past its buffer), the float format reads
-// data[0] (the engine read &data[0]; libopus gives s16, so neither path runs today), and an unknown sample format ends
-// the part (the engine aborted).
+// (their test-only copy: Tests/EngineReference/), keeping their decisions so the output matches the engine's sample for sample. The
+// engine's decoder was FFmpeg's libopus wrapper, which an FFmpeg build may lack (its native Opus decoder orders 3 to 8 channels
+// differently and gives other samples), so the packets go to libopus set up as that wrapper does, and are trimmed as FFmpeg's
+// decode layer trims them. Differences: a channel id the stream does not have reads as unmapped (the engine read past its buffer),
+// at most a part's first second is read (what the core keeps of a segment), a part larger than a listener downloads (128 KiB) is
+// refused, and one whose map names more ssrcs than the core keeps of a segment (32) has no audio.
 
 namespace broadcast_media {
 
@@ -32,6 +35,23 @@ namespace {
 
 constexpr int kFrameSamples = 480;
 constexpr int kMaxChannels = 8;
+constexpr size_t kMaxPartSize = 128 * 1024;
+constexpr int kMaxSamples = (int)broadcast_audio::Core::kSampleRate;
+constexpr int kMaxFrames = kMaxSamples / kFrameSamples;
+// libavcodec/libopusdec.c: OPUS_HEAD_SIZE and MAX_FRAME_SIZE.
+constexpr int kOpusHeadSize = 19;
+constexpr int kMaxPacketSamples = 960 * 6;
+// libavcodec/vorbis_data.c ff_vorbis_channel_layout_offsets, by which the libopus wrapper reorders 3 to 8 channels.
+constexpr uint8_t kVorbisChannelLayoutOffsets[kMaxChannels][kMaxChannels] = {
+    { 0 },
+    { 0, 1 },
+    { 0, 2, 1 },
+    { 0, 1, 2, 3 },
+    { 0, 2, 1, 3, 4 },
+    { 0, 2, 1, 5, 3, 4 },
+    { 0, 2, 1, 6, 5, 3, 4 },
+    { 0, 2, 1, 7, 5, 6, 3, 4 },
+};
 
 struct ChannelUpdate {
     int32_t frameIndex = 0;
@@ -58,18 +78,19 @@ std::vector<ChannelUpdate> parseChannelUpdates(std::string const &data) {
         return {};
     }
     const auto count = readUInt32(data, offset);
-    if (!count) {
+    if (!count || *count > (data.size() - offset) / 12) {
         return {};
     }
     std::vector<ChannelUpdate> result;
-    for (uint32_t i = 0; i < count.value(); i++) {
+    result.reserve(*count);
+    for (uint32_t i = 0; i < *count; i++) {
         const auto frameIndex = readUInt32(data, offset);
         const auto channelId = readUInt32(data, offset);
         const auto ssrc = readUInt32(data, offset);
         if (!frameIndex || !channelId || !ssrc) {
             return {};
         }
-        result.push_back(ChannelUpdate{(int32_t)frameIndex.value(), (int32_t)channelId.value(), ssrc.value()});
+        result.push_back(ChannelUpdate{(int32_t)*frameIndex, (int32_t)*channelId, *ssrc});
     }
     return result;
 }
@@ -91,15 +112,20 @@ std::vector<std::string> splitString(std::string const &string, char delimiter) 
     return result;
 }
 
-int16_t sampleFloatToInt16(float sample) {
-    return av_clip_int16(static_cast<int32_t>(lrint(sample * 32767)));
+// The stream's duration in milliseconds, rounded down; 0 when it is unknown or does not fit.
+int streamDurationMs(AVStream const *stream) {
+    if (stream->duration <= 0 || stream->time_base.den <= 0) {
+        return 0;
+    }
+    const int64_t durationMs = av_rescale_rnd(stream->duration, (int64_t)stream->time_base.num * 1000, stream->time_base.den, AV_ROUND_DOWN);
+    return (durationMs >= 0 && durationMs <= INT_MAX) ? (int)durationMs : 0;
 }
 
 // The part opened for reading: its Ogg demuxer over a copy of the bytes, the first audio stream and its metadata.
 class OpenedPart {
 public:
     static std::unique_ptr<OpenedPart> open(const uint8_t *data, size_t size) {
-        if (!data || size == 0) {
+        if (!data || size == 0 || size > kMaxPartSize) {
             return nullptr;
         }
         auto part = std::unique_ptr<OpenedPart>(new OpenedPart(data, size));
@@ -113,21 +139,17 @@ public:
         if (_format) {
             avformat_close_input(&_format);
         }
-        if (codecParameters) {
-            avcodec_parameters_free(&codecParameters);
-        }
     }
 
     AVFormatContext *format() const {
         return _format;
     }
 
-    AVRational timeBase() const {
-        return _format->streams[streamIndex]->time_base;
+    AVCodecParameters const *codecParameters() const {
+        return _format->streams[streamIndex]->codecpar;
     }
 
     int streamIndex = -1;
-    AVCodecParameters *codecParameters = nullptr;
     int durationMs = 0;
     std::vector<ChannelUpdate> updates;
     // Endpoint → ACTIVE_MASK bit.
@@ -145,13 +167,9 @@ private:
             return;
         }
         _format->pb = _io.context();
+        // The Ogg demuxer reads the headers, the comments and the length here; probing the stream would decode it.
         if (avformat_open_input(&_format, "", inputFormat, nullptr) < 0) {
             // avformat_open_input frees the context on failure.
-            _format = nullptr;
-            return;
-        }
-        if (avformat_find_stream_info(_format, nullptr) < 0) {
-            avformat_close_input(&_format);
             _format = nullptr;
             return;
         }
@@ -160,10 +178,8 @@ private:
             if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
                 continue;
             }
-            codecParameters = avcodec_parameters_alloc();
-            avcodec_parameters_copy(codecParameters, stream->codecpar);
             streamIndex = (int)i;
-            durationMs = (int)(stream->duration * av_q2d(stream->time_base) * 1000);
+            durationMs = streamDurationMs(stream);
             readMetadata(stream->metadata);
             break;
         }
@@ -206,70 +222,56 @@ private:
     AVFormatContext *_format = nullptr;
 };
 
-bool sameCodecParameters(AVCodecParameters const *lhs, AVCodecParameters const *rhs) {
-    return lhs->codec_id == rhs->codec_id && lhs->format == rhs->format && lhs->ch_layout.nb_channels == rhs->ch_layout.nb_channels;
-}
-
 // One part's Opus decoder: a fresh one per part, as the old engine's MediaSegment carried its own (its
 // StreamingMediaContext); the engine's persistent decoder serves only unified AAC.
 struct ListenerAudioCodec {
-    AVCodecParameters *parameters = nullptr;
-    AVRational timeBase = {0, 1};
-    AVCodecContext *context = nullptr;
-    bool created = false;
+    OpusMSDecoder *decoder = nullptr;
+    int channels = 0;
+    int preSkip = 0;
 
     ~ListenerAudioCodec() {
-        reset();
-    }
-
-    void reset() {
-        if (context) {
-            avcodec_free_context(&context);
-        }
-        if (parameters) {
-            avcodec_parameters_free(&parameters);
-        }
-        created = false;
-    }
-
-    void maybeReset(AVCodecParameters const *newParameters, AVRational newTimeBase) {
-        if (created && sameCodecParameters(parameters, newParameters) && timeBase.num == newTimeBase.num && timeBase.den == newTimeBase.den) {
-            return;
-        }
-        reset();
-        created = true;
-        parameters = avcodec_parameters_alloc();
-        avcodec_parameters_copy(parameters, newParameters);
-        timeBase = newTimeBase;
-        const AVCodec *codec = avcodec_find_decoder(newParameters->codec_id);
-        if (!codec) {
-            return;
-        }
-        context = avcodec_alloc_context3(codec);
-        if (avcodec_parameters_to_context(context, newParameters) < 0) {
-            avcodec_free_context(&context);
-            return;
-        }
-        context->pkt_timebase = newTimeBase;
-        if (avcodec_open2(context, codec, nullptr) < 0) {
-            avcodec_free_context(&context);
+        if (decoder) {
+            opus_multistream_decoder_destroy(decoder);
         }
     }
 
-    int decode(AVCodecParameters const *newParameters, AVRational newTimeBase, AVPacket *packet, AVFrame *frame) {
-        maybeReset(newParameters, newTimeBase);
-        if (!context) {
-            return -1;
+    // libopus_decode_init() from the stream's OpusHead (the whole header packet), for 1 to 8 channels.
+    bool open(AVCodecParameters const *parameters) {
+        if (parameters->codec_id != AV_CODEC_ID_OPUS || !parameters->extradata || parameters->extradata_size < kOpusHeadSize) {
+            return false;
         }
-        int result = avcodec_send_packet(context, packet);
-        if (result < 0) {
-            return result;
+        const uint8_t *head = parameters->extradata;
+        channels = head[9];
+        if (channels < 1 || channels > kMaxChannels) {
+            return false;
         }
-        const int bytesPerSample = av_get_bytes_per_sample(context->sample_fmt);
-        if (bytesPerSample != 2 && bytesPerSample != 4) {
-            return -1;
+        preSkip = AV_RL16(head + 10);
+        const int gain = (int16_t)AV_RL16(head + 16);
+        const int channelMap = head[18];
+        int streams = 1;
+        int coupled = channels > 1 ? 1 : 0;
+        uint8_t mapping[kMaxChannels] = { 0, 1 };
+        const uint8_t *table = mapping;
+        if (parameters->extradata_size >= kOpusHeadSize + 2 + channels) {
+            streams = head[kOpusHeadSize];
+            coupled = head[kOpusHeadSize + 1];
+            table = head + kOpusHeadSize + 2;
+        } else if (channels > 2 || channelMap != 0) {
+            return false;
         }
-        return avcodec_receive_frame(context, frame);
+        // libopus allocates by the stream counts, which may name more coded channels than there are outputs.
+        if (streams + coupled > kMaxChannels) {
+            return false;
+        }
+        if (channels > 2) {
+            for (int i = 0; i < channels; i++) {
+                mapping[i] = table[kVorbisChannelLayoutOffsets[channels - 1][i]];
+            }
+            table = mapping;
+        }
+        int error = OPUS_OK;
+        decoder = opus_multistream_decoder_create((opus_int32)broadcast_audio::Core::kSampleRate, channels, streams, coupled, table, &error);
+        return decoder && opus_multistream_decoder_ctl(decoder, OPUS_SET_GAIN(gain)) == OPUS_OK;
     }
 };
 
@@ -278,14 +280,15 @@ class PcmReader {
 public:
     PcmReader(OpenedPart &part, ListenerAudioCodec &codec) :
     _part(part),
-    _codec(codec) {
+    _codec(codec),
+    _skip(codec.preSkip),
+    _decodeLimit(kMaxSamples + codec.preSkip) {
         _packet = av_packet_alloc();
-        _frame = av_frame_alloc();
+        _buffer.resize((size_t)(kMaxPacketSamples * codec.channels));
     }
 
     ~PcmReader() {
         av_packet_free(&_packet);
-        av_frame_free(&_frame);
     }
 
     struct Result {
@@ -294,123 +297,90 @@ public:
     };
 
     Result read(std::vector<int16_t> &out) {
-        if (_readToEnd || !_packet || !_frame) {
+        if (_readToEnd || !_packet) {
             return Result();
         }
         Result result;
-        if (_bufferOffset >= _bufferSize) {
-            fill();
+        const int channels = _codec.channels;
+        if (out.size() != (size_t)(kFrameSamples * channels)) {
+            out.resize((size_t)(kFrameSamples * channels));
         }
-        if (out.size() != (size_t)(kFrameSamples * _channels)) {
-            out.resize((size_t)(kFrameSamples * _channels));
-        }
-        const int wanted = _channels != 0 ? (int)out.size() / _channels : 0;
-        int written = 0;
-        while (written < wanted) {
+        while (result.samples < kFrameSamples) {
             if (_bufferOffset >= _bufferSize) {
                 fill();
                 if (_bufferOffset >= _bufferSize) {
                     break;
                 }
             }
-            const int count = std::min(_bufferSize - _bufferOffset, wanted - written);
-            if (count != 0) {
-                std::copy(_buffer.begin() + _bufferOffset * _channels, _buffer.begin() + (_bufferOffset + count) * _channels, out.begin() + written * _channels);
-                _bufferOffset += count;
-                written += count;
-                result.samples += count;
-            }
+            const int count = std::min(_bufferSize - _bufferOffset, kFrameSamples - result.samples);
+            std::copy(_buffer.begin() + _bufferOffset * channels, _buffer.begin() + (_bufferOffset + count) * channels, out.begin() + result.samples * channels);
+            _bufferOffset += count;
+            result.samples += count;
         }
-        result.channels = _channels;
+        result.channels = channels;
         return result;
     }
 
 private:
+    // libopus_decode() of the stream's next packets, trimmed as the decode layer's discard_samples() trims them, until
+    // one leaves samples. A packet that fails to decode ends the part, and so does the decode limit: one second past
+    // the pre-skip, however much of it the trimming drops.
     void fill() {
         _bufferSize = 0;
         _bufferOffset = 0;
-        if (_readToEnd) {
-            return;
-        }
-        int result = 0;
-        while (true) {
-            result = av_read_frame(_part.format(), _packet);
-            if (result < 0) {
+        while (!_readToEnd) {
+            if (_decoded >= _decodeLimit || av_read_frame(_part.format(), _packet) < 0) {
                 _readToEnd = true;
                 return;
             }
-            if (_packet->stream_index != _part.streamIndex) {
+            if (_packet->stream_index != _part.streamIndex || _packet->size <= 0) {
                 av_packet_unref(_packet);
                 continue;
             }
-            result = _codec.decode(_part.codecParameters, _part.timeBase(), _packet, _frame);
+            const int samples = opus_multistream_decode(_codec.decoder, _packet->data, _packet->size, _buffer.data(), kMaxPacketSamples, 0);
+            if (samples < 0) {
+                av_packet_unref(_packet);
+                _readToEnd = true;
+                return;
+            }
+            _decoded += samples;
+            uint32_t padding = 0;
+            size_t sideSize = 0;
+            const uint8_t *side = av_packet_get_side_data(_packet, AV_PKT_DATA_SKIP_SAMPLES, &sideSize);
+            if (side && sideSize >= 10) {
+                _skip = std::max<int>(0, (int32_t)AV_RL32(side));
+                padding = AV_RL32(side + 4);
+            }
+            const bool discard = (_packet->flags & AV_PKT_FLAG_DISCARD) != 0;
             av_packet_unref(_packet);
-            if (result == AVERROR(EAGAIN)) {
+            if (discard) {
+                _skip = std::max(0, _skip - samples);
                 continue;
             }
-            break;
-        }
-        if (result != 0) {
-            _readToEnd = true;
-            return;
-        }
-        const int frameChannels = _frame->ch_layout.nb_channels;
-        if (_channels == 0) {
-            _channels = frameChannels;
-        }
-        if (_channels == 0 || frameChannels != _channels || frameChannels > kMaxChannels) {
-            _readToEnd = true;
-            return;
-        }
-        const int samples = _frame->nb_samples;
-        if (_buffer.size() < (size_t)(samples * frameChannels)) {
-            _buffer.resize((size_t)(samples * frameChannels));
-        }
-        switch (_frame->format) {
-        case AV_SAMPLE_FMT_S16:
-            std::memcpy(_buffer.data(), _frame->data[0], (size_t)samples * 2 * (size_t)frameChannels);
-            break;
-        case AV_SAMPLE_FMT_S16P: {
-            int16_t *to = _buffer.data();
-            for (int sample = 0; sample < samples; sample++) {
-                for (int channel = 0; channel < frameChannels; channel++) {
-                    *to++ = ((const int16_t *)_frame->data[channel])[sample];
-                }
+            const int start = std::min(_skip, samples);
+            _skip -= start;
+            int end = samples;
+            if (padding > 0 && padding <= (uint32_t)(samples - start)) {
+                end -= (int)padding;
             }
-            break;
-        }
-        case AV_SAMPLE_FMT_FLT: {
-            const float *from = (const float *)_frame->data[0];
-            for (int i = 0; i < samples * frameChannels; i++) {
-                _buffer[(size_t)i] = sampleFloatToInt16(from[i]);
+            if (start < end) {
+                _bufferOffset = start;
+                _bufferSize = end;
+                return;
             }
-            break;
         }
-        case AV_SAMPLE_FMT_FLTP: {
-            int16_t *to = _buffer.data();
-            for (int sample = 0; sample < samples; sample++) {
-                for (int channel = 0; channel < frameChannels; channel++) {
-                    *to++ = sampleFloatToInt16(((const float *)_frame->data[channel])[sample]);
-                }
-            }
-            break;
-        }
-        default:
-            _readToEnd = true;
-            return;
-        }
-        _bufferSize = samples;
-        _bufferOffset = 0;
     }
 
     OpenedPart &_part;
     ListenerAudioCodec &_codec;
     AVPacket *_packet = nullptr;
-    AVFrame *_frame = nullptr;
     std::vector<int16_t> _buffer;
     int _bufferSize = 0;
     int _bufferOffset = 0;
-    int _channels = 0;
+    // The decode layer's skip_samples: the pre-skip, then what a packet's skip side data sets.
+    int _skip = 0;
+    int _decoded = 0;
+    int _decodeLimit = 0;
     bool _readToEnd = false;
 };
 
@@ -472,6 +442,9 @@ std::optional<DecodedListenerAudio> decodeListenerAudio(const uint8_t *data, siz
     std::set<uint32_t> ssrcs;
     for (auto const &update : part->updates) {
         ssrcs.insert(update.ssrc);
+        if (ssrcs.size() > broadcast_audio::Core::kMaxChannelsPerSegment) {
+            return result;
+        }
     }
     struct Accumulated {
         std::vector<int16_t> samples;
@@ -484,12 +457,15 @@ std::optional<DecodedListenerAudio> decodeListenerAudio(const uint8_t *data, siz
     }
 
     ListenerAudioCodec codec;
+    if (!codec.open(part->codecParameters())) {
+        return result;
+    }
     PcmReader reader(*part, codec);
     std::vector<Mapping> mapping;
     std::vector<int16_t> pcm;
     int frameIndex = 0;
     size_t position = 0;
-    while (true) {
+    while (frameIndex < kMaxFrames) {
         for (auto const &update : part->updates) {
             if (update.frameIndex == frameIndex) {
                 updateMapping(mapping, update.ssrc, update.channelId);
@@ -503,11 +479,11 @@ std::optional<DecodedListenerAudio> decodeListenerAudio(const uint8_t *data, siz
             Accumulated &entry = it.second;
             entry.samples.resize(position + (size_t)read.samples, 0);
             const auto channel = mappedChannel(mapping, it.first);
-            if (!channel || channel.value() < 0 || channel.value() >= read.channels) {
+            if (!channel || *channel < 0 || *channel >= read.channels) {
                 continue;
             }
             for (int j = 0; j < read.samples; j++) {
-                entry.samples[position + (size_t)j] = pcm[(size_t)(channel.value() + j * read.channels)];
+                entry.samples[position + (size_t)j] = pcm[(size_t)(*channel + j * read.channels)];
             }
             entry.first = std::min(entry.first, position);
             entry.end = position + (size_t)read.samples;
