@@ -68,6 +68,7 @@
 #include "third-party/json11.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -205,9 +206,7 @@ private:
 //
 // Computes a peak amplitude for one remote audio track by sinking decoded PCM
 // samples from PeerConnection. The polling timer reads `consumeLevel()` to
-// build `audioLevelsUpdated` reports, one entry per sink: the receive stream
-// hands it every mixed frame, silence included, so an SSRC is reported until
-// removeSsrcs releases its receiver.
+// build `audioLevelsUpdated` reports.
 class GRAudioLevelSink : public webrtc::AudioTrackSinkInterface {
 public:
     GRAudioLevelSink() = default;
@@ -420,15 +419,16 @@ private:
 // across multiple receivers triggers Register{Sink,}TransformedFrameCallback
 // last-writer-wins overwrites (verified empirically in the abandoned Task 7).
 //
-// Today this is pure pass-through (forwards every frame unchanged via the
-// registered broadcast sink). The e2e PR will add a `decryptHook` that
-// runs in Transform() before OnTransformedFrame. Per-receiver state (e.g.,
-// per-user key derivation) lives on this instance; shared state lives in a
-// separate refcounted object passed in at construction.
+// It forwards every frame unchanged and marks the receiver's audio as arrived
+// for pollAudioLevels().
 class GRPerReceiverAudioTransformer : public webrtc::FrameTransformerInterface {
 public:
+    explicit GRPerReceiverAudioTransformer(std::shared_ptr<std::atomic<bool>> audioArrived)
+        : _audioArrived(std::move(audioArrived)) {}
+
     void Transform(std::unique_ptr<webrtc::TransformableFrameInterface> frame) override {
         if (!frame) return;
+        _audioArrived->store(true);
         const uint32_t ssrc = frame->GetSsrc();
         webrtc::scoped_refptr<webrtc::TransformedFrameCallback> sink;
         bool logFirst = false;
@@ -470,6 +470,7 @@ public:
     }
 
 private:
+    const std::shared_ptr<std::atomic<bool>> _audioArrived;
     webrtc::Mutex _mu;
     webrtc::scoped_refptr<webrtc::TransformedFrameCallback> _sink RTC_GUARDED_BY(_mu);
     bool _loggedFirstTransform RTC_GUARDED_BY(_mu) = false;
@@ -2394,9 +2395,12 @@ private:
                         auto userIds = _userIds;
                         auto threads = _threads;
                         const auto weakSelf = std::weak_ptr<GroupInstanceReferenceInternal>(shared_from_this());
+                        auto audioArrived = info.audioArrived;
                         info.perReceiverTransformer = webrtc::make_ref_counted<FrameTransformer>(
                             false, _e2eEncryptDecrypt,
-                            [userIds, threads, weakSelf](uint32_t frameSsrc) -> int64_t {
+                            [userIds, threads, weakSelf, audioArrived](uint32_t frameSsrc) -> int64_t {
+                                // FrameTransformer calls this once per received frame.
+                                audioArrived->store(true);
                                 if (!userIds->isKnown(frameSsrc)) {
                                     // Once this m-line exists the SSRC's packets demux here and
                                     // nowhere else (OnUnDemuxableRtpPacket no longer fires for
@@ -2417,7 +2421,7 @@ private:
                             _payloadTypeMapping, nullptr, nullptr);
                     } else {
                         info.perReceiverTransformer =
-                            webrtc::make_ref_counted<GRPerReceiverAudioTransformer>();
+                            webrtc::make_ref_counted<GRPerReceiverAudioTransformer>(info.audioArrived);
                     }
                     info.transceiver->receiver()
                         ->SetDepacketizerToDecoderFrameTransformer(info.perReceiverTransformer);
@@ -2975,13 +2979,14 @@ private:
             _myAudioLevelAndSpeech->set(compressedAudioLevel, isSpeaking);
         }
 
-        // Read computed peak amplitudes from each per-receiver sink, one entry
-        // per SSRC whatever its level (a silent sink reads 0), until
-        // removeSsrcs releases the SSRC.
+        // Each per-receiver sink is fed every mixed frame, silence included, so
+        // report an SSRC only when its audio arrived since the previous poll, as
+        // CustomImpl does; each sink is drained every poll.
         constexpr float kVoiceThreshold = 0.02f;
         for (auto& [ssrc, info] : _remoteSsrcs) {
             if (!info.levelSink) continue;
             float level = info.levelSink->consumeLevel();
+            if (!info.audioArrived->exchange(false)) continue;
             GroupLevelUpdate entry;
             entry.ssrc = ssrc;
             entry.value.level = level;
@@ -3082,6 +3087,7 @@ private:
         webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver;
         std::unique_ptr<GRAudioLevelSink> levelSink;
         webrtc::scoped_refptr<webrtc::FrameTransformerInterface> perReceiverTransformer;
+        std::shared_ptr<std::atomic<bool>> audioArrived = std::make_shared<std::atomic<bool>>(false);
     };
 
     // Remote video endpoints.
