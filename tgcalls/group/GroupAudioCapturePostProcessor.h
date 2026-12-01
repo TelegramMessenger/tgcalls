@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "common_audio/resampler/include/push_resampler.h"
 #include "group/GroupInstanceImpl.h"
 #include "modules/audio_processing/include/audio_processing.h"
 #include "rtc_base/synchronization/mutex.h"
@@ -74,10 +75,11 @@ private:
     std::function<void(GroupLevelValue const &)> _updated;
     std::shared_ptr<NoiseSuppressionConfiguration> _noiseSuppressionConfiguration;
 
-    int _currentSampleRate = 0;
-
     DenoiseState *_denoiseState = nullptr;
     std::vector<float> _frameSamples;
+    std::vector<float> _inputSamples;
+    webrtc::PushResampler<float> _inputResampler;
+    webrtc::PushResampler<float> _outputResampler;
     int32_t _peakCount = 0;
     float _peak = 0;
     VadHistory _history;

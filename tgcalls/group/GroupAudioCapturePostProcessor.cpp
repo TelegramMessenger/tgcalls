@@ -47,6 +47,7 @@ _externalAudioSamples(externalAudioSamples),
 _externalAudioSamplesMutex(externalAudioSamplesMutex) {
     int frameSize = rnnoise_get_frame_size();
     _frameSamples.resize(frameSize);
+    _inputSamples.resize(frameSize);
 
     _denoiseState = rnnoise_create(nullptr);
 }
@@ -58,7 +59,6 @@ AudioCapturePostProcessor::~AudioCapturePostProcessor() {
 }
 
 void AudioCapturePostProcessor::Initialize(int sample_rate_hz, int num_channels) {
-    _currentSampleRate = sample_rate_hz;
 }
 
 void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
@@ -72,38 +72,36 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
         return;
     }
     
-    webrtc::AudioBuffer *buffer = originalBuffer;
-    bool freeBuffer = false;
-    
-    if (buffer->num_frames() != _frameSamples.size()) {
-        //TODO:optimize by running processing in another thread
-        freeBuffer = true;
-        size_t sourceSampleRate = _currentSampleRate;
-        webrtc::AudioBuffer *newBuffer = new webrtc::AudioBuffer(sourceSampleRate, 1, 48000, 1, 48000, 1);
-        webrtc::StreamConfig config((int)sourceSampleRate, 1);
-        newBuffer->CopyFrom(buffer->channels(), config);
-        buffer = newBuffer;
+    const webrtc::MonoView<float> channel = originalBuffer->view().AsMono();
+    const bool nativeSize = (channel.size() == _frameSamples.size());
+    webrtc::MonoView<float> samples = channel;
+    if (!nativeSize) {
+        samples = webrtc::MonoView<float>(_inputSamples);
+        _inputResampler.Resample(channel, samples);
     }
 
     float sourcePeak = 0.0f;
-    float *sourceSamples = buffer->channels()[0];
-    for (int i = 0; i < _frameSamples.size(); i++) {
-        sourcePeak = std::max(std::fabs(sourceSamples[i]), sourcePeak);
+    for (int i = 0; i < samples.size(); i++) {
+        sourcePeak = std::max(std::fabs(samples[i]), sourcePeak);
     }
 
     if (_noiseSuppressionConfiguration) {
         float vadProbability = 0.0f;
         if (sourcePeak >= 0.01f) {
-            vadProbability = rnnoise_process_frame(_denoiseState, _frameSamples.data(), buffer->channels()[0]);
+            vadProbability = rnnoise_process_frame(_denoiseState, _frameSamples.data(), samples.data());
             if (_noiseSuppressionConfiguration->isEnabled) {
-                memcpy(buffer->channels()[0], _frameSamples.data(), _frameSamples.size() * sizeof(float));
+                if (nativeSize) {
+                    memcpy(channel.data(), _frameSamples.data(), _frameSamples.size() * sizeof(float));
+                } else {
+                    _outputResampler.Resample(_frameSamples, channel);
+                    samples = webrtc::MonoView<float>(_frameSamples);
+                }
             }
         }
 
         float peak = 0;
         int peakCount = 0;
-        const float *samples = buffer->channels_const()[0];
-        for (int i = 0; i < buffer->num_frames(); i++) {
+        for (int i = 0; i < samples.size(); i++) {
             float sample = samples[i];
             if (sample < 0) {
                 sample = -sample;
@@ -133,8 +131,7 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
     } else {
         float peak = 0;
         int peakCount = 0;
-        const float *samples = buffer->channels_const()[0];
-        for (int i = 0; i < buffer->num_frames(); i++) {
+        for (int i = 0; i < samples.size(); i++) {
             float sample = samples[i];
             if (sample < 0) {
                 sample = -sample;
@@ -164,9 +161,9 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
     if (_externalAudioSamplesMutex && _externalAudioSamples) {
         _externalAudioSamplesMutex->Lock();
         if (!_externalAudioSamples->empty()) {
-            float *bufferData = buffer->channels()[0];
+            float *bufferData = samples.data();
             int takenSamples = 0;
-            for (int i = 0; i < _externalAudioSamples->size() && i < _frameSamples.size(); i++) {
+            for (int i = 0; i < _externalAudioSamples->size() && i < samples.size(); i++) {
                 float sample = (*_externalAudioSamples)[i];
                 sample += bufferData[i];
                 sample = std::min(sample, 32768.f);
@@ -179,10 +176,6 @@ void AudioCapturePostProcessor::Process(webrtc::AudioBuffer *originalBuffer) {
             }
         }
         _externalAudioSamplesMutex->Unlock();
-    }
-    
-    if (freeBuffer) {
-        delete buffer;
     }
 }
 
