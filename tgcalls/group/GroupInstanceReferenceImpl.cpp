@@ -1283,12 +1283,14 @@ public:
         for (const auto& candidate : _remoteTransport.candidates) {
             int port = 0;
             try { port = std::stoi(candidate.port); } catch (...) { continue; }
+            int component = 0;
+            try { component = std::stoi(candidate.component); } catch (...) { continue; }
             int priority = 0;
             try { priority = std::stoi(candidate.priority); } catch (...) {}
 
             webrtc::Candidate c;
             c.set_foundation(candidate.foundation);
-            c.set_component(std::stoi(candidate.component));
+            c.set_component(component);
             c.set_protocol(candidate.protocol);
             c.set_priority(priority);
             c.set_address(webrtc::SocketAddress(candidate.ip, port));
@@ -1753,13 +1755,16 @@ public:
         // Add ICE candidates.
         if (!bundleMids.empty()) {
             for (const auto& candidate : _remoteTransport.candidates) {
-                int port = std::stoi(candidate.port);
+                int port = 0;
+                try { port = std::stoi(candidate.port); } catch (...) { continue; }
+                int component = 0;
+                try { component = std::stoi(candidate.component); } catch (...) { continue; }
                 int priority = 0;
                 try { priority = std::stoi(candidate.priority); } catch (...) {}
 
                 webrtc::Candidate c;
                 c.set_foundation(candidate.foundation);
-                c.set_component(std::stoi(candidate.component));
+                c.set_component(component);
                 c.set_protocol(candidate.protocol);
                 c.set_priority(priority);
                 c.set_address(webrtc::SocketAddress(candidate.ip, port));
