@@ -14,11 +14,11 @@ class SpscQueue {
     static_assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0, "capacity must be a power of two");
 
 public:
-    // Producer. False when full.
-    bool push(T const &value) {
+    // Producer. False when full; a push that reserves slots is also refused while only those slots are left.
+    bool push(T const &value, size_t reserved = 0) {
         const size_t tail = _tail.load(std::memory_order_relaxed);
         const size_t head = _head.load(std::memory_order_acquire);
-        if (tail - head >= Capacity) {
+        if (tail - head + reserved >= Capacity) {
             return false;
         }
         _items[tail & (Capacity - 1)] = value;

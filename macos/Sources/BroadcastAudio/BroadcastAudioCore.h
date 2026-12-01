@@ -70,13 +70,14 @@ public:
     // kMaxChannelsPerSegment are dropped.
     bool enqueueSegment(int64_t timestampMs, const ChannelSamples *channels, size_t channelCount);
     // Control thread: the playhead enters the segment at `startUs` on the core's clock, `offsetMs` into it. False when
-    // the command queue is full.
+    // the command queue has only its last slot left, which is kept for a reset.
     bool play(int64_t timestampMs, int64_t startUs, int32_t offsetMs);
     void setActive(bool active);
     bool isActive() const;
     // Any number of ssrcs; applies to queued segments too. An unchanged volume costs nothing.
     void setVolume(uint32_t ssrc, float gain);
-    // Forgets every segment and play. False when the command queue is full.
+    // Forgets every segment and play. Always true: only a reset takes the command queue's last slot, so a full queue
+    // already ends in one.
     bool reset();
     // The levels since the last call, per ssrc.
     std::vector<Level> takeLevels();
