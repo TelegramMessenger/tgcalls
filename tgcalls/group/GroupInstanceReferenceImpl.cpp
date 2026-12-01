@@ -205,9 +205,9 @@ private:
 //
 // Computes a peak amplitude for one remote audio track by sinking decoded PCM
 // samples from PeerConnection. The polling timer reads `consumeLevel()` to
-// build `audioLevelsUpdated` reports — a sink that has not received any
-// samples since the last poll returns 0 and is skipped, so we never report a
-// level for a known-but-silent SSRC.
+// build `audioLevelsUpdated` reports, one entry per sink: the receive stream
+// hands it every mixed frame, silence included, so an SSRC is reported until
+// removeSsrcs releases its receiver.
 class GRAudioLevelSink : public webrtc::AudioTrackSinkInterface {
 public:
     GRAudioLevelSink() = default;
@@ -397,6 +397,11 @@ public:
             return true;
         }
         return _seen.insert(ssrc).second;
+    }
+
+    void forget(uint32_t ssrc) {
+        webrtc::MutexLock lock(&_mutex);
+        _seen.erase(ssrc);
     }
 
 private:
@@ -612,8 +617,8 @@ public:
         }
 
         // Group calls never negotiate payload types per pair; mungeVideoCodecsInOffer
-        // pins VP8 100 / VP9 102 / H264 104 and buildRemoteAnswer speaks 104. VP9 is
-        // absent here exactly as it is in CustomImpl's table.
+        // pins VP8 100 / VP9 102 / H264 104 and buildRemoteAnswer speaks 104 (100 for
+        // an outgoing VP8). VP9 is absent here exactly as it is in CustomImpl's table.
         _payloadTypeMapping.insert(std::make_pair(kOpusPayloadType, FrameTransformerPayloadType::Opus));
         _payloadTypeMapping.insert(std::make_pair(100, FrameTransformerPayloadType::VP8));
         _payloadTypeMapping.insert(std::make_pair(104, FrameTransformerPayloadType::H264));
@@ -1344,13 +1349,30 @@ public:
         return inputs;
     }
 
+    // As CustomImpl's configureVideoParams: the first preference our outgoing m-line offers (VP8 at 100), else H264.
+    bool outgoingVideoSendsVp8() const {
+        if (_videoCodecPreferences.empty()
+            || _videoCodecPreferences.front() != VideoCodecName::VP8
+            || !_outgoingVideoTransceiver) {
+            return false;
+        }
+        const auto mid = _outgoingVideoTransceiver->mid();
+        const auto localDesc = _peerConnection->local_description();
+        if (!mid || !localDesc || !localDesc->description()) {
+            return false;
+        }
+        const auto localMedia = localDesc->description()->GetContentDescriptionByName(*mid);
+        const auto vp8 = localMedia ? webrtc::FindCodecById(localMedia->codecs(), 100) : nullptr;
+        return vp8 && absl::EqualsIgnoreCase(vp8->name, webrtc::kVp8CodecName);
+    }
+
     // Whether the screen share sends AV1 (GroupAv1Decision), and the log lines that say so, as CustomImpl's. At the join
-    // response, before the first answer: its outgoing m-line carries the send codecs (H264, this engine's only base
-    // codec) and the descriptor.
+    // response, before the first answer: its outgoing m-line carries the send codecs (the base codec: VP8 when
+    // outgoingVideoSendsVp8, else H264) and the descriptor.
     void decideAv1Sending() {
         auto inputs = av1Inputs();
         inputs.serverListsAv1 = groupPayloadTypesListAv1(_serverVideoPayloadTypes);
-        inputs.baseCodecName = webrtc::kH264CodecName;
+        inputs.baseCodecName = outgoingVideoSendsVp8() ? webrtc::kVp8CodecName : webrtc::kH264CodecName;
         inputs.layerCount = (int)_outgoingVideoSsrcs.size();
         auto decision = decideGroupAv1TopLayer(inputs);
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
@@ -1484,6 +1506,12 @@ public:
             auto* localMedia = localContent.media_description();
             if (!localMedia) continue;
 
+            if (localContent.rejected) {
+                cricketDesc->AddContent(mid, localContent.type, true, localMedia->Clone());
+                cricketDesc->AddTransportInfo(webrtc::TransportInfo(mid, transportDesc));
+                continue;
+            }
+
             if (localMedia->type() == webrtc::MediaType::DATA) {
                 // --- Data channel: clone from local offer ---
                 auto dataContent = localMedia->Clone();
@@ -1584,25 +1612,29 @@ public:
                                    _outgoingVideoTransceiver->mid().has_value() &&
                                    *_outgoingVideoTransceiver->mid() == mid);
 
-                // H264 codec: PT 104 (primary). Our outgoing m-line answers with the profile it
+                // Primary codec: H264 PT 104, or VP8 PT 100 on our outgoing m-line when it sends VP8
+                // (outgoingVideoSendsVp8). Our outgoing m-line answers H264 with the profile it
                 // offered: an answer naming another H264 profile negotiates no H264 at all, and the
                 // in-app screen capture's encoder offers constrained high at level 5.2 only.
-                webrtc::Codec h264 = webrtc::CreateVideoCodec(104, "H264");
-                h264.SetParam("level-asymmetry-allowed", "1");
-                h264.SetParam("packetization-mode", "1");
-                h264.SetParam("profile-level-id", isOutgoing ? offeredH264ProfileLevelId(localMedia, "42e01f") : "42e01f");
-                if (isOutgoing && _iosInAppScreencast) {
-                    RTC_LOG(LS_INFO) << "GroupRef: Screencast video codec: H264, profile-level-id: " << offeredH264ProfileLevelId(localMedia, "none");
+                const bool sendsVp8 = isOutgoing && outgoingVideoSendsVp8();
+                const int primaryPayloadType = sendsVp8 ? 100 : 104;
+                webrtc::Codec primary = webrtc::CreateVideoCodec(primaryPayloadType, sendsVp8 ? webrtc::kVp8CodecName : webrtc::kH264CodecName);
+                if (!sendsVp8) {
+                    primary.SetParam("level-asymmetry-allowed", "1");
+                    primary.SetParam("packetization-mode", "1");
+                    primary.SetParam("profile-level-id", isOutgoing ? offeredH264ProfileLevelId(localMedia, "42e01f") : "42e01f");
+                    if (isOutgoing && _iosInAppScreencast) {
+                        RTC_LOG(LS_INFO) << "GroupRef: Screencast video codec: H264, profile-level-id: " << offeredH264ProfileLevelId(localMedia, "none");
+                    }
                 }
-                h264.AddFeedbackParam(webrtc::FeedbackParam("nack"));
-                h264.AddFeedbackParam(webrtc::FeedbackParam("nack", "pli"));
-                h264.AddFeedbackParam(webrtc::FeedbackParam("ccm", "fir"));
-                h264.AddFeedbackParam(webrtc::FeedbackParam("goog-remb"));
-                h264.AddFeedbackParam(webrtc::FeedbackParam("transport-cc"));
+                primary.AddFeedbackParam(webrtc::FeedbackParam("nack"));
+                primary.AddFeedbackParam(webrtc::FeedbackParam("nack", "pli"));
+                primary.AddFeedbackParam(webrtc::FeedbackParam("ccm", "fir"));
+                primary.AddFeedbackParam(webrtc::FeedbackParam("goog-remb"));
+                primary.AddFeedbackParam(webrtc::FeedbackParam("transport-cc"));
 
-                // RTX codec: PT 105 (apt=104).
-                webrtc::Codec rtx = webrtc::CreateVideoCodec(105, "rtx");
-                rtx.SetParam("apt", "104");
+                // RTX codec: PT 105 (apt=104), or 101 (apt=100) for VP8.
+                webrtc::Codec rtx = webrtc::CreateVideoRtxCodec(primaryPayloadType + 1, primaryPayloadType);
 
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
                 // Our AV1 screen share (decideAv1Sending): the answer's first codec is the send codec. Single and Every
@@ -1615,7 +1647,7 @@ public:
                     addGroupAv1Codecs(videoContent.get());
                 }
 #endif
-                videoContent->AddCodec(h264);
+                videoContent->AddCodec(primary);
                 videoContent->AddCodec(rtx);
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
                 if (outgoingAv1 && !av1First) {
@@ -1858,7 +1890,25 @@ public:
         }
     }
 
-    void removeSsrcs(std::vector<uint32_t>) {}
+    void removeSsrcs(std::vector<uint32_t> ssrcs) {
+        bool stopped = false;
+        for (uint32_t ssrc : ssrcs) {
+            auto it = _remoteSsrcs.find(ssrc);
+            if (it == _remoteSsrcs.end()) {
+                continue;
+            }
+            if (it->second.transceiver) {
+                it->second.transceiver->StopStandard();
+                stopped = true;
+            }
+            _remoteSsrcs.erase(it);
+            _audioSsrcTap->forget(ssrc);
+            RTC_LOG(LS_INFO) << "GroupRef: removed audio SSRC " << ssrc;
+        }
+        if (stopped) {
+            renegotiate();
+        }
+    }
     void removeIncomingVideoSource(uint32_t) {}
     void setIsNoiseSuppressionEnabled(bool isNoiseSuppressionEnabled) {
         if (_noiseSuppressionConfiguration) {
@@ -2198,6 +2248,7 @@ public:
             if (requestedEndpoints.find(it->first) == requestedEndpoints.end()) {
                 RTC_LOG(LS_INFO) << "GroupRef: Removing video endpoint " << it->first;
                 detachVideoSinkProxy(it->first);
+                it->second.transceiver->StopStandard();
                 it = _remoteVideoEndpoints.erase(it);
                 changed = true;
             } else {
@@ -2671,25 +2722,7 @@ private:
         _isRenegotiating = false;
         if (_pendingRenegotiation) {
             _pendingRenegotiation = false;
-            // Only renegotiate if there are unnegotiated transceivers (no mid yet).
-            bool hasUnnegotiated = false;
-            for (auto& [ssrc, info] : _remoteSsrcs) {
-                if (info.transceiver && !info.transceiver->mid().has_value()) {
-                    hasUnnegotiated = true;
-                    break;
-                }
-            }
-            if (!hasUnnegotiated) {
-                for (auto& [epId, ep] : _remoteVideoEndpoints) {
-                    if (ep.transceiver && !ep.transceiver->mid().has_value()) {
-                        hasUnnegotiated = true;
-                        break;
-                    }
-                }
-            }
-            if (hasUnnegotiated) {
-                renegotiate();
-            }
+            renegotiate();
         }
     }
 
@@ -2942,11 +2975,9 @@ private:
             _myAudioLevelAndSpeech->set(compressedAudioLevel, isSpeaking);
         }
 
-        // Read computed peak amplitudes from each per-receiver sink. Sinks
-        // that have not produced samples since the last poll return 0 — we
-        // skip emitting an entry for them so the application is not told
-        // about phantom levels for SSRCs that exist but aren't producing
-        // audio.
+        // Read computed peak amplitudes from each per-receiver sink, one entry
+        // per SSRC whatever its level (a silent sink reads 0), until
+        // removeSsrcs releases the SSRC.
         constexpr float kVoiceThreshold = 0.02f;
         for (auto& [ssrc, info] : _remoteSsrcs) {
             if (!info.levelSink) continue;
