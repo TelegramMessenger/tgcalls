@@ -190,6 +190,7 @@ public:
 	virtual void setInputVolume(float level) = 0;
 	virtual void setOutputVolume(float level) = 0;
 	virtual void setAudioOutputDuckingEnabled(bool enabled) = 0;
+    // 48 kHz mono s16, native byte order. In the one-to-one engines an empty block clears the pending samples.
     virtual void addExternalAudioSamples(std::vector<uint8_t> &&samples) {
     }
 

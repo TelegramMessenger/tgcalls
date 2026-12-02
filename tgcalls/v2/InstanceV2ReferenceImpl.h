@@ -38,6 +38,7 @@ public:
 	void setInputVolume(float level) override;
 	void setOutputVolume(float level) override;
 	void setAudioOutputDuckingEnabled(bool enabled) override;
+    void addExternalAudioSamples(std::vector<uint8_t> &&samples) override;
     void setIsLowBatteryLevel(bool isLowBatteryLevel) override;
     void setVideoSendAv1AllowedByPower(bool allowed) override;
     void setVideoSendCodecOverride(std::string const &codecName) override;

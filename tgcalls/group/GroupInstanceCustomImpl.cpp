@@ -471,63 +471,6 @@ private:
 
 };
 
-
-
-class AudioInjectionPostProcessor : public webrtc::CustomProcessing {
-public:
-    AudioInjectionPostProcessor(std::vector<float> *externalAudioSamples, webrtc::Mutex *externalAudioSamplesMutex) :
-    _externalAudioSamples(externalAudioSamples),
-    _externalAudioSamplesMutex(externalAudioSamplesMutex) {
-    }
-
-    virtual ~AudioInjectionPostProcessor() {
-    }
-
-private:
-    virtual void Initialize(int sample_rate_hz, int num_channels) override {
-    }
-
-    virtual void Process(webrtc::AudioBuffer *buffer) override {
-        if (!buffer) {
-            return;
-        }
-        if (buffer->num_channels() != 1) {
-            return;
-        }
-
-        if (_externalAudioSamplesMutex && _externalAudioSamples) {
-            _externalAudioSamplesMutex->Lock();
-            if (!_externalAudioSamples->empty()) {
-                float *bufferData = buffer->channels()[0];
-                int takenSamples = 0;
-                for (int i = 0; i < _externalAudioSamples->size() && i < buffer->num_frames(); i++) {
-                    float sample = (*_externalAudioSamples)[i];
-                    sample += bufferData[i];
-                    sample = std::min(sample, 32768.f);
-                    sample = std::max(sample, -32768.f);
-                    bufferData[i] = sample;
-                    takenSamples++;
-                }
-                if (takenSamples != 0) {
-                    _externalAudioSamples->erase(_externalAudioSamples->begin(), _externalAudioSamples->begin() + takenSamples);
-                }
-            }
-            _externalAudioSamplesMutex->Unlock();
-        }
-    }
-
-    virtual std::string ToString() const override {
-        return "CustomPostProcessing";
-    }
-
-    virtual void SetRuntimeSetting(webrtc::AudioProcessing::RuntimeSetting setting) override {
-    }
-
-private:
-    std::vector<float> *_externalAudioSamples = nullptr;
-    webrtc::Mutex *_externalAudioSamplesMutex = nullptr;
-};
-
 class MyAudioLevelHolder {
 public:
     MyAudioLevelHolder() {

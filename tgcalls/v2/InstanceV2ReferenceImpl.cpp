@@ -5,6 +5,7 @@
 #include "VideoCapturerInterface.h"
 #include "v2/InstanceNetworking.h"
 #include "v2/Signaling.h"
+#include "group/GroupExternalAudio.h"
 #include "group/GroupOpusDred.h"
 #include "group/ScreencastSendParameters.h"
 
@@ -555,8 +556,10 @@ public:
 
         peerConnectionFactoryDependencies.adm = _audioDeviceModule;
         
+        webrtc::BuiltinAudioProcessingBuilder audioProcessingBuilder;
+        audioProcessingBuilder.SetCapturePostProcessing(std::make_unique<AudioInjectionPostProcessor>(&_externalAudioSamples, &_externalAudioSamplesMutex));
         peerConnectionFactoryDependencies.audio_processing_builder = webrtc::CustomAudioProcessing(
-            webrtc::BuiltinAudioProcessingBuilder().Build(*peerConnectionFactoryDependencies.env));
+            audioProcessingBuilder.Build(*peerConnectionFactoryDependencies.env));
         
         // Opus only, as webrtc::CreateAudio{En,De}coderFactory<AudioEncoderOpus/AudioDecoderOpus>; with DRED the
         // encoders get its duration and the weights, the decoders the weights (group/GroupOpusDred.h).
@@ -2150,9 +2153,16 @@ public:
             if (_outgoingAudioTrack) {
                 _outgoingAudioTrack->set_enabled(!_isMicrophoneMuted);
             }
+            if (_isMicrophoneMuted) {
+                addExternalAudioSamples({});
+            }
 
             sendMediaState();
         }
+    }
+
+    void addExternalAudioSamples(std::vector<uint8_t> &&samples) {
+        addOneToOneExternalAudioSamples(_externalAudioSamples, _externalAudioSamplesMutex, samples, _isMicrophoneMuted);
     }
 
     void connectIncomingVideoSink(webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver) {
@@ -2411,6 +2421,9 @@ private:
     bool _peerAnsweredAsDtlsClient = false;
     bool _useMtProto = false;
 
+    std::vector<float> _externalAudioSamples;
+    webrtc::Mutex _externalAudioSamplesMutex;
+
     webrtc::scoped_refptr<webrtc::AudioTrackInterface> _outgoingAudioTrack;
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> _outgoingAudioTransceiver;
     bool _isMicrophoneMuted = false;
@@ -2566,6 +2579,12 @@ void InstanceV2ReferenceImpl::setOutputVolume(float level) {
 }
 
 void InstanceV2ReferenceImpl::setAudioOutputDuckingEnabled(bool enabled) {
+}
+
+void InstanceV2ReferenceImpl::addExternalAudioSamples(std::vector<uint8_t> &&samples) {
+    _internal->perform([samples = std::move(samples)](InstanceV2ReferenceImplInternal *internal) mutable {
+        internal->addExternalAudioSamples(std::move(samples));
+    });
 }
 
 void InstanceV2ReferenceImpl::setAudioOutputGainControlEnabled(bool enabled) {

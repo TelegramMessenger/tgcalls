@@ -6,15 +6,20 @@
 #include <vector>
 
 #include "FakeAudioDeviceModule.h"
+#include "api/audio/audio_processing.h"
 #include "rtc_base/synchronization/mutex.h"
 
 namespace tgcalls {
 
-// A group screencast's app audio, as addExternalAudioSamples hands it over (48 kHz mono s16, native
-// byte order), shared by both group engines.
+// A screencast's app audio, as addExternalAudioSamples hands it over (48 kHz mono s16, native
+// byte order), shared by the group and one-to-one engines.
 
 // Appends samples to buffer (as float s16 values), keeping the newest 2 s. An odd byte count is ignored.
 void appendGroupExternalAudioSamples(std::vector<float> &buffer, webrtc::Mutex &mutex, std::vector<uint8_t> const &samples);
+
+// The one-to-one engines' addExternalAudioSamples: an empty block clears buffer, other samples are dropped while the
+// microphone is muted and appended otherwise.
+void addOneToOneExternalAudioSamples(std::vector<float> &buffer, webrtc::Mutex &mutex, std::vector<uint8_t> const &samples, bool muted);
 
 // FakeAudioDeviceModule's recorder for that buffer: 10 ms (480 samples) per Record() once that much is
 // buffered, nothing before.
@@ -38,6 +43,21 @@ private:
     std::function<void(float)> _levelUpdated;
     float _peak = 0.0f;
     int _peakCount = 0;
+};
+
+class AudioInjectionPostProcessor : public webrtc::CustomProcessing {
+public:
+    AudioInjectionPostProcessor(std::vector<float> *externalAudioSamples, webrtc::Mutex *externalAudioSamplesMutex);
+    ~AudioInjectionPostProcessor() override;
+
+private:
+    void Initialize(int sample_rate_hz, int num_channels) override;
+    void Process(webrtc::AudioBuffer *buffer) override;
+    std::string ToString() const override;
+    void SetRuntimeSetting(webrtc::AudioProcessing::RuntimeSetting setting) override;
+
+    std::vector<float> *_externalAudioSamples = nullptr;
+    webrtc::Mutex *_externalAudioSamplesMutex = nullptr;
 };
 
 } // namespace tgcalls

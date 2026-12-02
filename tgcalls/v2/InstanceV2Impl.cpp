@@ -10,6 +10,7 @@
 #include "v2/Signaling.h"
 #include "v2/ContentNegotiation.h"
 #include "group/ScreencastSendParameters.h"
+#include "group/GroupExternalAudio.h"
 
 #include "CodecSelectHelper.h"
 #include "platform/PlatformInterface.h"
@@ -1147,7 +1148,9 @@ public:
 
         peerConnectionFactoryDependencies.adm = _audioDeviceModule;
 
-        peerConnectionFactoryDependencies.audio_processing_builder = webrtc::CustomAudioProcessing(webrtc::BuiltinAudioProcessingBuilder().Build(_webrtcEnvironment));
+        webrtc::BuiltinAudioProcessingBuilder audioProcessingBuilder;
+        audioProcessingBuilder.SetCapturePostProcessing(std::make_unique<AudioInjectionPostProcessor>(&_externalAudioSamples, &_externalAudioSamplesMutex));
+        peerConnectionFactoryDependencies.audio_processing_builder = webrtc::CustomAudioProcessing(audioProcessingBuilder.Build(_webrtcEnvironment));
 
         _availableVideoFormats = peerConnectionFactoryDependencies.video_encoder_factory->GetSupportedFormats();
         
@@ -2054,9 +2057,16 @@ public:
             if (_outgoingAudioChannel) {
                 _outgoingAudioChannel->setIsMuted(muteMicrophone);
             }
+            if (muteMicrophone) {
+                addExternalAudioSamples({});
+            }
 
             sendMediaState();
         }
+    }
+
+    void addExternalAudioSamples(std::vector<uint8_t> &&samples) {
+        addOneToOneExternalAudioSamples(_externalAudioSamples, _externalAudioSamplesMutex, samples, _isMicrophoneMuted);
     }
 
     void setIncomingVideoOutput(std::weak_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink) {
@@ -2239,6 +2249,9 @@ private:
     std::vector<webrtc::Candidate> _pendingIceCandidates;
     bool _isDataChannelOpen = false;
 
+    std::vector<float> _externalAudioSamples;
+    webrtc::Mutex _externalAudioSamplesMutex;
+
     std::unique_ptr<webrtc::RtcEventLogNull> _eventLog;
     std::unique_ptr<webrtc::TaskQueueFactory> _taskQueueFactory;
     std::unique_ptr<webrtc::Call> _call;
@@ -2367,6 +2380,12 @@ void InstanceV2Impl::setOutputVolume(float level) {
 }
 
 void InstanceV2Impl::setAudioOutputDuckingEnabled(bool enabled) {
+}
+
+void InstanceV2Impl::addExternalAudioSamples(std::vector<uint8_t> &&samples) {
+    _internal->perform([samples = std::move(samples)](InstanceV2ImplInternal *internal) mutable {
+        internal->addExternalAudioSamples(std::move(samples));
+    });
 }
 
 void InstanceV2Impl::setAudioOutputGainControlEnabled(bool enabled) {

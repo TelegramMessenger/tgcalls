@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "common_audio/include/audio_util.h"
+#include "modules/audio_processing/audio_buffer.h"
 
 namespace tgcalls {
 
@@ -19,6 +20,15 @@ void appendGroupExternalAudioSamples(std::vector<float> &buffer, webrtc::Mutex &
 
     if (buffer.size() > 2 * 48000) {
         buffer.erase(buffer.begin(), buffer.begin() + (buffer.size() - 2 * 48000));
+    }
+}
+
+void addOneToOneExternalAudioSamples(std::vector<float> &buffer, webrtc::Mutex &mutex, std::vector<uint8_t> const &samples, bool muted) {
+    if (samples.empty()) {
+        webrtc::MutexLock lock(&mutex);
+        buffer.clear();
+    } else if (!muted) {
+        appendGroupExternalAudioSamples(buffer, mutex, samples);
     }
 }
 
@@ -81,6 +91,53 @@ int32_t ExternalAudioRecorder::WaitForUs() {
     _externalAudioSamplesMutex->Unlock();
 
     return 1000;
+}
+
+AudioInjectionPostProcessor::AudioInjectionPostProcessor(std::vector<float> *externalAudioSamples, webrtc::Mutex *externalAudioSamplesMutex) :
+_externalAudioSamples(externalAudioSamples),
+_externalAudioSamplesMutex(externalAudioSamplesMutex) {
+}
+
+AudioInjectionPostProcessor::~AudioInjectionPostProcessor() {
+}
+
+void AudioInjectionPostProcessor::Initialize(int sample_rate_hz, int num_channels) {
+}
+
+void AudioInjectionPostProcessor::Process(webrtc::AudioBuffer *buffer) {
+    if (!buffer) {
+        return;
+    }
+    if (buffer->num_channels() != 1) {
+        return;
+    }
+
+    if (_externalAudioSamplesMutex && _externalAudioSamples) {
+        _externalAudioSamplesMutex->Lock();
+        if (!_externalAudioSamples->empty()) {
+            float *bufferData = buffer->channels()[0];
+            int takenSamples = 0;
+            for (int i = 0; i < _externalAudioSamples->size() && i < buffer->num_frames(); i++) {
+                float sample = (*_externalAudioSamples)[i];
+                sample += bufferData[i];
+                sample = std::min(sample, 32768.f);
+                sample = std::max(sample, -32768.f);
+                bufferData[i] = sample;
+                takenSamples++;
+            }
+            if (takenSamples != 0) {
+                _externalAudioSamples->erase(_externalAudioSamples->begin(), _externalAudioSamples->begin() + takenSamples);
+            }
+        }
+        _externalAudioSamplesMutex->Unlock();
+    }
+}
+
+std::string AudioInjectionPostProcessor::ToString() const {
+    return "CustomPostProcessing";
+}
+
+void AudioInjectionPostProcessor::SetRuntimeSetting(webrtc::AudioProcessing::RuntimeSetting setting) {
 }
 
 } // namespace tgcalls
