@@ -416,6 +416,7 @@ class InstanceV2ReferenceImplInternal : public std::enable_shared_from_this<Inst
 public:
     InstanceV2ReferenceImplInternal(Descriptor &&descriptor, std::shared_ptr<Threads> threads,
                                     std::shared_ptr<VideoStatsLineStore> videoStatsLine) :
+    _outputVolume(descriptor.mediaDevicesConfig.outputVolume),
     _signalingProtocolVersion(signalingProtocolVersion(descriptor.version)),
     _threads(threads),
     _videoStatsLine(std::move(videoStatsLine)),
@@ -737,6 +738,10 @@ public:
             std::string mid = transceiver->mid().value();
 
             switch (transceiver->media_type()) {
+                case webrtc::MediaType::AUDIO: {
+                    strong->applyOutputVolume(transceiver->receiver());
+                    break;
+                }
                 case webrtc::MediaType::VIDEO: {
                     if (strong->_incomingVideoTransceivers.find(mid) == strong->_incomingVideoTransceivers.end()) {
                         strong->_incomingVideoTransceivers.insert(std::make_pair(mid, transceiver));
@@ -2146,6 +2151,22 @@ public:
     void setNetworkType(NetworkType networkType) {
     }
 
+    void applyOutputVolume(webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver) {
+        auto track = receiver->track();
+        if (track && track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind) {
+            static_cast<webrtc::AudioTrackInterface *>(track.get())->GetSource()->SetVolume(_outputVolume);
+        }
+    }
+
+    void setOutputVolume(float level) {
+        _outputVolume = level;
+        if (_peerConnection) {
+            for (const auto &receiver : _peerConnection->GetReceivers()) {
+                applyOutputVolume(receiver);
+            }
+        }
+    }
+
     void setMuteMicrophone(bool muteMicrophone) {
         if (_isMicrophoneMuted != muteMicrophone) {
             _isMicrophoneMuted = muteMicrophone;
@@ -2358,6 +2379,7 @@ private:
     }
 
 private:
+    float _outputVolume;
     SignalingProtocolVersion _signalingProtocolVersion;
     std::shared_ptr<Threads> _threads;
     std::shared_ptr<VideoStatsLineStore> _videoStatsLine;
@@ -2576,6 +2598,9 @@ void InstanceV2ReferenceImpl::setInputVolume(float level) {
 }
 
 void InstanceV2ReferenceImpl::setOutputVolume(float level) {
+    _internal->perform([level](InstanceV2ReferenceImplInternal *internal) {
+        internal->setOutputVolume(level);
+    });
 }
 
 void InstanceV2ReferenceImpl::setAudioOutputDuckingEnabled(bool enabled) {

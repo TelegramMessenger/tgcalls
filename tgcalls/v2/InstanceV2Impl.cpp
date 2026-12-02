@@ -404,7 +404,9 @@ public:
     }
 
     void setVolume(double value) {
-        _audioChannel->receive_channel()->SetOutputVolume(_ssrc, value);
+        _threads->getWorkerThread()->BlockingCall([&] {
+            _audioChannel->receive_channel()->SetOutputVolume(_ssrc, value);
+        });
     }
 
     void updateActivity() {
@@ -1521,6 +1523,7 @@ public:
                             _audioLevelUpdated,
                             _threads
                         ));
+                        _incomingAudioChannel->setVolume(_devicesConfig.outputVolume);
                     }
 
                     break;
@@ -2050,6 +2053,13 @@ public:
 
     }
 
+    void setOutputVolume(float level) {
+        _devicesConfig.outputVolume = level;
+        if (_incomingAudioChannel) {
+            _incomingAudioChannel->setVolume(level);
+        }
+    }
+
     void setMuteMicrophone(bool muteMicrophone) {
         if (_isMicrophoneMuted != muteMicrophone) {
             _isMicrophoneMuted = muteMicrophone;
@@ -2377,6 +2387,9 @@ void InstanceV2Impl::setInputVolume(float level) {
 }
 
 void InstanceV2Impl::setOutputVolume(float level) {
+    _internal->perform([level](InstanceV2ImplInternal *internal) {
+        internal->setOutputVolume(level);
+    });
 }
 
 void InstanceV2Impl::setAudioOutputDuckingEnabled(bool enabled) {
