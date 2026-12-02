@@ -24,7 +24,7 @@ static RTCVideoFrame *customToObjCVideoFrame(const webrtc::VideoFrame &frame, RT
     [[RTCVideoFrame alloc] initWithBuffer:webrtc::ToObjCVideoFrameBuffer(frame.video_frame_buffer())
                                  rotation:rotation
                               timeStampNs:frame.timestamp_us() * webrtc::kNumNanosecsPerMicrosec];
-    videoFrame.timeStamp = frame.timestamp();
+    videoFrame.timeStamp = frame.rtp_timestamp();
 
     return videoFrame;
 }

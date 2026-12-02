@@ -22,10 +22,6 @@
 #include "rtc_base/network/sent_packet.h"
 #include "rtc_base/ssl_certificate.h"
 
-namespace webrtc {
-class TurnCustomizer;
-}
-
 namespace tgcalls {
 
 extern const int STUN_ATTR_TURN_LOGGING_ID;
@@ -228,10 +224,6 @@ private:
     bool standaloneReflectorMode_ = false;
     uint32_t standaloneReflectorRoleId_ = 0;
     bool resolve_remote_candidate_ip_ = false;
-    
-    // Optional TurnCustomizer that can modify outgoing messages. Once set, this
-    // must outlive the ReflectorPort's lifetime.
-    webrtc::TurnCustomizer* turn_customizer_ = nullptr;
     
     webrtc::ScopedTaskSafety task_safety_;
     

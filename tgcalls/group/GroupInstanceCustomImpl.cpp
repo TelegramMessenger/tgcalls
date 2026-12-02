@@ -3455,7 +3455,7 @@ private:
     // See GroupInstanceDescriptor::allowAv1ScreencastSending, av1TestEncoderFails.
     bool _allowAv1ScreencastSending{false};
     GroupAv1ScreencastLayers _av1ScreencastLayers{GroupAv1ScreencastLayers::Every};
-    bool _av1TestEncoderFails{false};
+    [[maybe_unused]] bool _av1TestEncoderFails{false};
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
     // The in-app screen share's AV1 top layer: the switch its encoder factory reads (only when allowed), and whether
     // the top layer is AV1 now (decideAv1TopLayer; false again after the AV1 encoder failed).
