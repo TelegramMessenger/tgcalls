@@ -162,6 +162,9 @@ void SourceFrameCallbackImpl::OnCaptureResult(
 
     fittedSize.width -= (fittedSize.width % 4);
     fittedSize.height -= (fittedSize.height % 4);
+    if (fittedSize.width <= 0 || fittedSize.height <= 0) {
+        return;
+    }
 
     const auto outputSize = webrtc::DesktopSize{
         fittedSize.width,
