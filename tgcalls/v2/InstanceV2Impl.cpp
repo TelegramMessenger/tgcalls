@@ -319,6 +319,7 @@ public:
         webrtc::RtpTransport *rtpTransport,
         webrtc::UniqueRandomIdGenerator *randomIdGenerator,
         signaling::MediaContent const &mediaContent,
+        float volume,
         std::function<void(float)> onAudioLevelUpdated,
         std::shared_ptr<Threads> threads) :
     _threads(threads),
@@ -374,12 +375,13 @@ public:
         streamParams.set_stream_ids({ streamId });
         incomingAudioDescription->AddStream(streamParams);
 
-        threads->getWorkerThread()->BlockingCall([this, &outgoingAudioDescription, &incomingAudioDescription, onAudioLevelUpdated = std::move(onAudioLevelUpdated), ssrc = mediaContent.ssrc]() {
+        threads->getWorkerThread()->BlockingCall([this, &outgoingAudioDescription, &incomingAudioDescription, onAudioLevelUpdated = std::move(onAudioLevelUpdated), ssrc = mediaContent.ssrc, volume]() {
             disablePayloadTypeDemuxing(_audioChannel);
             setLocalContent(_audioChannel, outgoingAudioDescription.get(), webrtc::SdpType::kOffer);
             setRemoteContent(_audioChannel, incomingAudioDescription.get(), webrtc::SdpType::kAnswer);
 
             std::unique_ptr<AudioSinkImpl> audioLevelSink(new AudioSinkImpl(std::move(onAudioLevelUpdated)));
+            _audioChannel->receive_channel()->SetOutputVolume(ssrc, volume);
             _audioChannel->receive_channel()->SetRawAudioSink(ssrc, std::move(audioLevelSink));
         });
 
@@ -1520,10 +1522,10 @@ public:
                             _rtpTransport,
                             _uniqueRandomIdGenerator.get(),
                             content,
+                            _devicesConfig.outputVolume,
                             _audioLevelUpdated,
                             _threads
                         ));
-                        _incomingAudioChannel->setVolume(_devicesConfig.outputVolume);
                     }
 
                     break;
