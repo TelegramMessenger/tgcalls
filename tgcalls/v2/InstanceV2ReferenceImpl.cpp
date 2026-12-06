@@ -1829,7 +1829,7 @@ public:
 
         auto videoCaptureImpl = GetVideoCaptureAssumingSameThread(videoCapture.get());
         if (videoCaptureImpl) {
-            // On iOS and Android a screen capture goes out as the camera does (this engine has no
+            // With kPrivateCallScreenAsVideo a screen capture goes out as the camera does (no
             // separate screencast channel); only its encoding differs, below.
             const bool isScreenCapture = videoCaptureImpl->isScreenCapture();
             if (!isScreenCapture || kPrivateCallScreenAsVideo) {

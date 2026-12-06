@@ -6,7 +6,7 @@
 
 // The private-call screen-capture changes are iOS's (screen captures sent as video on 10/11, 14 and
 // 18/19, and the 13.0.0 screencast channel's H264-first order and 2 Mbit/s / 60 fps caps): tgcalls is
-// shared with Desktop and Android, whose screencasts stay as they were. The CLI (TGCALLS_ALLOW_TEST_KNOBS)
+// shared with Desktop and Android, which take only the first (below). The CLI (TGCALLS_ALLOW_TEST_KNOBS)
 // builds them too, so its --video-screencast checks exercise them on the host.
 #if defined(WEBRTC_IOS) || (defined(TGCALLS_ALLOW_TEST_KNOBS) && TGCALLS_ALLOW_TEST_KNOBS)
 #define TGCALLS_IOS_PRIVATE_CALL_SCREENCAST 1
@@ -18,8 +18,8 @@
 // 18/19 CallCoreHost) send a private call's screen capture on the camera's transceiver, with the
 // screencast encoding, instead of dropping it: on iOS (with the rest of the changes above) and on
 // Android, whose app shares the screen in private calls through the same capture interface. Desktop
-// keeps dropping it.
-#if TGCALLS_IOS_PRIVATE_CALL_SCREENCAST || defined(WEBRTC_ANDROID)
+// sends it too (WEBRTC_APP_TDESKTOP, defined by its lib_tgcalls), on 10/11, the only one it builds.
+#if TGCALLS_IOS_PRIVATE_CALL_SCREENCAST || defined(WEBRTC_ANDROID) || defined(WEBRTC_APP_TDESKTOP)
 #define TGCALLS_PRIVATE_CALL_SCREEN_AS_VIDEO 1
 #else
 #define TGCALLS_PRIVATE_CALL_SCREEN_AS_VIDEO 0
