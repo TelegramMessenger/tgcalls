@@ -199,11 +199,15 @@ public:
     virtual void setVideoSendAv1AllowedByPower(bool allowed) {
     }
     // Debug controls for the camera sender, applied at once and without a renegotiation: the codec forced to
-    // `codecName` among the negotiated ones ("AV1", "H265", "H264", "VP9", "VP8"; empty: the engine's own choice) and
-    // the bitrate cap in kbps (0: the engine's own). Only InstanceV2ReferenceImpl implements them.
+    // `codecName` among the negotiated ones ("AV1", "H265", "H264", "VP9", "VP8"; empty: the engine's own choice),
+    // the bitrate cap in kbps (0: the engine's own) and the resolution limit in lines (720 for 720p: the frame is
+    // scaled down to fit in 1280x720, either orientation, never up; 0: the source's own size). Only
+    // InstanceV2ReferenceImpl implements them.
     virtual void setVideoSendCodecOverride(std::string const &codecName) {
     }
     virtual void setVideoSendMaxBitrateKbps(int kbps) {
+    }
+    virtual void setVideoSendMaxResolution(int lines) {
     }
     // The latest "video stats" line (InstanceV2ReferenceImpl; empty elsewhere and before the first one), for a debug
     // readout. Any thread.

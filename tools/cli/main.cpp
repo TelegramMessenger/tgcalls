@@ -764,15 +764,17 @@ int main(int argc, char* argv[]) {
         bool allowed;
     };
     std::vector<Av1PowerEvent> av1PowerEvents;
-    // --video-codec-override caller|callee:MS:CODEC (CODEC "auto" clears it) and --video-max-bitrate
-    // caller|callee:MS:KBPS (0: the engine's own): that side's debug controls MS after the instances are created
-    // (Instance::setVideoSendCodecOverride / setVideoSendMaxBitrateKbps). Repeatable.
+    // --video-codec-override caller|callee:MS:CODEC (CODEC "auto" clears it), --video-max-bitrate
+    // caller|callee:MS:KBPS (0: the engine's own) and --video-max-resolution caller|callee:MS:LINES (720 for 720p; 0:
+    // the source's own size): that side's debug controls MS after the instances are created
+    // (Instance::setVideoSendCodecOverride / setVideoSendMaxBitrateKbps / setVideoSendMaxResolution). Repeatable.
     struct VideoSendDebugEvent {
+        enum class Kind { Codec, MaxBitrate, MaxResolution };
         int ms;
         bool caller;
-        bool isCodec;
+        Kind kind;
         std::string codec;
-        int kbps;
+        int value;
     };
     std::vector<VideoSendDebugEvent> videoSendDebugEvents;
     bool earlyVideoRequest = false;
@@ -849,23 +851,26 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             av1PowerEvents.push_back({std::atoi(value.c_str() + colon + 1), side == "caller", allowed});
-        } else if ((std::string(argv[i]) == "--video-codec-override" || std::string(argv[i]) == "--video-max-bitrate") && i + 1 < argc) {
-            const bool isCodec = std::string(argv[i]) == "--video-codec-override";
+        } else if ((std::string(argv[i]) == "--video-codec-override" || std::string(argv[i]) == "--video-max-bitrate" || std::string(argv[i]) == "--video-max-resolution") && i + 1 < argc) {
+            const std::string option = argv[i];
+            const auto kind = option == "--video-codec-override" ? VideoSendDebugEvent::Kind::Codec
+                : (option == "--video-max-bitrate" ? VideoSendDebugEvent::Kind::MaxBitrate : VideoSendDebugEvent::Kind::MaxResolution);
+            const bool isCodec = kind == VideoSendDebugEvent::Kind::Codec;
             const std::string value = argv[++i];
             const auto first = value.find(':');
             const auto second = first == std::string::npos ? std::string::npos : value.find(':', first + 1);
             const std::string side = first == std::string::npos ? std::string() : value.substr(0, first);
             if ((side != "caller" && side != "callee") || second == std::string::npos) {
-                fprintf(stderr, "%s takes caller|callee:MS:%s, got %s\n", argv[i - 1], isCodec ? "CODEC" : "KBPS", value.c_str());
+                fprintf(stderr, "%s takes caller|callee:MS:%s, got %s\n", argv[i - 1], isCodec ? "CODEC" : (kind == VideoSendDebugEvent::Kind::MaxBitrate ? "KBPS" : "LINES"), value.c_str());
                 return 1;
             }
             VideoSendDebugEvent event;
             event.ms = std::atoi(value.substr(first + 1, second - first - 1).c_str());
             event.caller = side == "caller";
-            event.isCodec = isCodec;
+            event.kind = kind;
             const std::string argument = value.substr(second + 1);
             event.codec = isCodec && argument != "auto" ? argument : std::string();
-            event.kbps = isCodec ? 0 : std::atoi(argument.c_str());
+            event.value = isCodec ? 0 : std::atoi(argument.c_str());
             videoSendDebugEvents.push_back(event);
         } else if (std::string(argv[i]) == "--early-video-request") {
             earlyVideoRequest = true;
@@ -1410,14 +1415,22 @@ int main(int argc, char* argv[]) {
                     const auto &debugEvent = videoSendDebugEvents[nextVideoSendDebugEvent++];
                     const char *sideName = debugEvent.caller ? "caller" : "callee";
                     auto &instance = debugEvent.caller ? callerInstance : calleeInstance;
-                    if (debugEvent.isCodec) {
-                        logMsg("Main", "video codec override on the %s at %d ms: %s", sideName, event.first, debugEvent.codec.empty() ? "auto" : debugEvent.codec.c_str());
-                        RTC_LOG(LS_INFO) << "tgcalls_cli: video codec override on the " << sideName << ": " << (debugEvent.codec.empty() ? "auto" : debugEvent.codec);
-                        instance->setVideoSendCodecOverride(debugEvent.codec);
-                    } else {
-                        logMsg("Main", "video max bitrate on the %s at %d ms: %d kbps", sideName, event.first, debugEvent.kbps);
-                        RTC_LOG(LS_INFO) << "tgcalls_cli: video max bitrate on the " << sideName << ": " << debugEvent.kbps << " kbps";
-                        instance->setVideoSendMaxBitrateKbps(debugEvent.kbps);
+                    switch (debugEvent.kind) {
+                        case VideoSendDebugEvent::Kind::Codec:
+                            logMsg("Main", "video codec override on the %s at %d ms: %s", sideName, event.first, debugEvent.codec.empty() ? "auto" : debugEvent.codec.c_str());
+                            RTC_LOG(LS_INFO) << "tgcalls_cli: video codec override on the " << sideName << ": " << (debugEvent.codec.empty() ? "auto" : debugEvent.codec);
+                            instance->setVideoSendCodecOverride(debugEvent.codec);
+                            break;
+                        case VideoSendDebugEvent::Kind::MaxBitrate:
+                            logMsg("Main", "video max bitrate on the %s at %d ms: %d kbps", sideName, event.first, debugEvent.value);
+                            RTC_LOG(LS_INFO) << "tgcalls_cli: video max bitrate on the " << sideName << ": " << debugEvent.value << " kbps";
+                            instance->setVideoSendMaxBitrateKbps(debugEvent.value);
+                            break;
+                        case VideoSendDebugEvent::Kind::MaxResolution:
+                            logMsg("Main", "video max resolution on the %s at %d ms: %d lines", sideName, event.first, debugEvent.value);
+                            RTC_LOG(LS_INFO) << "tgcalls_cli: video max resolution on the " << sideName << ": " << debugEvent.value << " lines";
+                            instance->setVideoSendMaxResolution(debugEvent.value);
+                            break;
                     }
                     break;
                 }

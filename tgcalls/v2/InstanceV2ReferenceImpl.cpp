@@ -12,6 +12,7 @@
 #include "api/audio/builtin_audio_processing_builder.h"
 #include "api/create_modular_peer_connection_factory.h"
 #include "api/environment/environment_factory.h"
+#include "api/video/resolution.h"
 #include "api/audio_codecs/audio_decoder_factory_template.h"
 #include "api/audio_codecs/audio_encoder_factory_template.h"
 #include "api/audio_codecs/opus/audio_decoder_opus.h"
@@ -1892,6 +1893,7 @@ public:
                             parameters.encodings[0].scale_resolution_down_by = screencast.scaleResolutionDownBy;
                         }
                         parameters.encodings[0].max_bitrate_bps = videoSendMaxBitrateBps();
+                        parameters.encodings[0].scale_resolution_down_to = videoSendMaxResolution();
                         _outgoingVideoTransceiver->sender()->SetParameters(parameters);
 
                         _outgoingVideoTrack->set_enabled(true);
@@ -2119,6 +2121,48 @@ public:
         const auto result = sender->SetParameters(parameters);
         if (!result.ok()) {
             RTC_LOG(LS_ERROR) << "InstanceV2ReferenceImpl: setting the video send max bitrate failed: " << result.message() << " (" << sideName() << ")";
+        }
+    }
+
+    // The debug limit as the sender's scale_resolution_down_to: 720 lines is 1280x720, which WebRTC turns to the
+    // frame's orientation (EncoderStreamFactory) and never scales up to; none, the source's own size.
+    std::optional<webrtc::Resolution> videoSendMaxResolution() const {
+        if (_videoSendMaxResolutionLines <= 0) {
+            return std::nullopt;
+        }
+        webrtc::Resolution resolution;
+        resolution.width = (_videoSendMaxResolutionLines * 16 + 4) / 9;
+        resolution.height = _videoSendMaxResolutionLines;
+        return resolution;
+    }
+
+    // Debug control: the camera sender's resolution limit, at once; 0 restores the source's own size.
+    void setVideoSendMaxResolution(int lines) {
+        const int value = std::max(0, lines);
+        if (_videoSendMaxResolutionLines == value) {
+            return;
+        }
+        _videoSendMaxResolutionLines = value;
+        const auto resolution = videoSendMaxResolution();
+        if (resolution) {
+            RTC_LOG(LS_INFO) << "InstanceV2ReferenceImpl: video send max resolution: " << resolution->width << "x" << resolution->height << " (" << sideName() << ")";
+        } else {
+            RTC_LOG(LS_INFO) << "InstanceV2ReferenceImpl: video send max resolution: default (" << sideName() << ")";
+        }
+        if (!_outgoingVideoTransceiver) {
+            return;
+        }
+        const auto sender = _outgoingVideoTransceiver->sender();
+        webrtc::RtpParameters parameters = sender->GetParameters();
+        if (parameters.encodings.empty()) {
+            return;
+        }
+        for (auto &encoding : parameters.encodings) {
+            encoding.scale_resolution_down_to = resolution;
+        }
+        const auto result = sender->SetParameters(parameters);
+        if (!result.ok()) {
+            RTC_LOG(LS_ERROR) << "InstanceV2ReferenceImpl: setting the video send max resolution failed: " << result.message() << " (" << sideName() << ")";
         }
     }
 
@@ -2363,6 +2407,7 @@ private:
     bool _av1EncoderFailed = false;
 #endif
     int _videoSendMaxBitrateKbps = 0;
+    int _videoSendMaxResolutionLines = 0;
     bool _videoSendIsScreenCapture = false;
     std::unique_ptr<Proxy> _proxy;
     bool _enableP2P = false;
@@ -2548,6 +2593,12 @@ void InstanceV2ReferenceImpl::setVideoSendCodecOverride(std::string const &codec
 void InstanceV2ReferenceImpl::setVideoSendMaxBitrateKbps(int kbps) {
     _internal->perform([kbps](InstanceV2ReferenceImplInternal *internal) {
         internal->setVideoSendMaxBitrateKbps(kbps);
+    });
+}
+
+void InstanceV2ReferenceImpl::setVideoSendMaxResolution(int lines) {
+    _internal->perform([lines](InstanceV2ReferenceImplInternal *internal) {
+        internal->setVideoSendMaxResolution(lines);
     });
 }
 

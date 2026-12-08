@@ -42,6 +42,7 @@ public:
     void setVideoSendAv1AllowedByPower(bool allowed) override;
     void setVideoSendCodecOverride(std::string const &codecName) override;
     void setVideoSendMaxBitrateKbps(int kbps) override;
+    void setVideoSendMaxResolution(int lines) override;
     std::string getVideoStatsLine() override;
     static std::vector<std::string> GetVersions();
     static int GetConnectionMaxLayer();

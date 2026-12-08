@@ -277,9 +277,11 @@ For group-churn: success = all churn cycles complete without crash/hang AND base
   camera schedule; repeatable. Writes `tgcalls_cli: AV1 paused|allowed by power on the <side>` into the `--log-file`.
   `run-av1-tests.sh` uses it (see "AV1 in InstanceV2ReferenceImpl").
 - `--video-codec-override caller|callee:MS:CODEC` (`auto` clears it) / `--video-max-bitrate caller|callee:MS:KBPS`
-  (0: the default) — p2p/reflector: that side's debug controls MS after the instances are created
-  (`Instance::setVideoSendCodecOverride` / `setVideoSendMaxBitrateKbps`), on the camera schedule; repeatable, kept in
-  command-line order at equal times. Writes `tgcalls_cli: video codec override|video max bitrate on the <side>: …`.
+  (0: the default) / `--video-max-resolution caller|callee:MS:LINES` (360 for 360p; 0: the source's own size) —
+  p2p/reflector: that side's debug controls MS after the instances are created (`Instance::setVideoSendCodecOverride`
+  / `setVideoSendMaxBitrateKbps` / `setVideoSendMaxResolution`), on the camera schedule; repeatable, kept in
+  command-line order at equal times. Writes `tgcalls_cli: video codec override|video max bitrate|video max resolution
+  on the <side>: …`.
 - `--video-sink-churn` — with `--video`, once frames flow each participant replaces every incoming video sink five times, one second apart (`addIncomingVideoOutput` with a fresh sink, old sink released) — what the app does on a quality switch, where the tile's view owns the sink. An engine that keeps a raw pointer to a dead sink segfaults in `rtc::VideoBroadcaster::OnFrame`; validation then counts frames on the NEW sinks only. Known limitation: in mixed groups the pairs receiving from a ReferenceImpl SENDER fail this (0 frames after the last replacement) because the host reference sender throttles to ~1–3 fps after the first seconds regardless of sinks (41–65 frames in 30 s vs ~750 from CustomImpl senders; `_minOutgoingVideoBitrateKbit` is never applied there) — use it with reference-only or CustomImpl-only groups, or with reference RECEIVERS of CustomImpl senders.
 - `--video-rerequest` — with `--video`, once frames flow each participant's SFU downlink gets a
   150 ms delay, then five rounds of `setRequestedVideoChannels({})` followed a second later by the
@@ -744,7 +746,11 @@ dav1d at runtime.
   the codec sent before the override is pinned again and the pin then dropped, because dropping a pin alone keeps
   WebRTC on the pinned codec until the next negotiation. `setVideoSendMaxBitrateKbps(kbps)` sets the sender's
   `max_bitrate_bps` (0: the default 1200 × 1024), also for a camera added later; it is a cap, so raising it shows only
-  as far as the bandwidth estimate goes. `getVideoStatsLine()` returns the latest `video stats` line, from any thread.
+  as far as the bandwidth estimate goes. `setVideoSendMaxResolution(lines)` sets the sender's
+  `scale_resolution_down_to` to lines × 16/9 by lines (720: 1280x720; 0: none, the source's own size), also for a
+  camera added later: WebRTC turns that box to the frame's orientation (`EncoderStreamFactory`) and never scales up, so
+  a portrait camera limited to 720 goes out at 720x1280 at most. It is a limit too: the bandwidth estimate and the
+  quality scaler may still send less. `getVideoStatsLine()` returns the latest `video stats` line, from any thread.
   All apply at once, without a renegotiation; every other engine ignores them.
 - **A failing AV1 encoder** (not created, `InitEncode` failed, `Encode` failed: SVT-AV1 at a preset its RTC build lacks
   did on device) is replaced by the codec this side would pin next, never WebRTC's default VP8. The engine wraps its
@@ -767,8 +773,8 @@ dav1d at runtime.
     when the sender rejects one.
   - `AV1 sending paused|allowed by power (<side>)`.
   - `video send codec override: <codec> (<side>)`, `… override cleared (<side>)`, `… override <codec> is not
-    negotiated (negotiated: …) (<side>)`, `video send codec pin removed (<side>)` and `video send max bitrate: N kbps|default
-    (<side>)`.
+    negotiated (negotiated: …) (<side>)`, `video send codec pin removed (<side>)`, `video send max bitrate: N kbps|default
+    (<side>)` and `video send max resolution: WxH|default (<side>)`.
   - `SvtAv1Encoder: initialized WxH, N kbps` and `Av1: encoding refused on this device`.
   - `video stats (<side>): send <codec> (<encoder>) WxH, F fps, encode E ms/frame, B kbps (target T), qp Q,
     keyframes K, quality limit <reason>; receive <codec> (<decoder>) WxH, …, decode D ms/frame, …, dropped N,
@@ -779,14 +785,15 @@ dav1d at runtime.
     Power Mode switches AV1 off). The encoder names are WebRTC's (`SvtAv1`, `VideoToolbox`); the decoders' too
     (`dav1d`, `VideoToolboxAV1`).
 - **Tests:**
-  - `tools/cli/run-av1-tests.sh`: fourteen p2p scenarios. They cover both sides on AV1, an incapable callee (including
+  - `tools/cli/run-av1-tests.sh`: fifteen p2p scenarios. They cover both sides on AV1, an incapable callee (including
     against an offer led by AV1), both killswitches, a peer without AV1 (no pin on either side), 10.0.0, late cameras,
     a mid-call power flip and power off before the camera. Each asserts the pins, the SetLocalDescription count and
-    frames both ways; the both-sides scenario also its `video stats` lines and a send rate at the 30 fps cap. Two
-    more drive the debug controls: H264 at 300 kbps mid-call and back (AV1 negotiated), and VP8 and back against a
-    peer without AV1 (the pin removed). A thirteenth forces H264 on both sides with the callee's H264 at another level
-    (`video_test_h264_level`). A fourteenth fails the caller's AV1 encoder (`video_av1_test_encoder_fails`): the caller
-    must go on with H264, never VP8.
+    frames both ways; the both-sides scenario also its `video stats` lines and a send rate at the 30 fps cap. Three
+    more drive the debug controls: H264 at 300 kbps mid-call and back (AV1 negotiated), VP8 and back against a peer
+    without AV1 (the pin removed), and 360p mid-call and back (`av1-debug-max-resolution`: the caller's stats lines
+    send 640x360, then 1280x720 again; the callee's stay at 1280x720). A fourteenth forces H264 on both sides with the
+    callee's H264 at another level (`video_test_h264_level`). A fifteenth fails the caller's AV1 encoder
+    (`video_av1_test_encoder_fails`): the caller must go on with H264, never VP8.
   - Host tests: `svt_av1_api_test` (`//third-party/svt-av1`), `svt_av1_encoder_test`, `av1_round_trip_test` (SVT-AV1,
     then WebRTC's AV1 packetizer and depacketizer, then dav1d), `av1_videotoolbox_decoder_test` (bit-exact against
     dav1d, macOS only), `av1_platform_factories_test`, `av1_send_codec_test`, `video_stats_log_test` (the stats line), `av1_encoder_fallback_test` (the selector and the

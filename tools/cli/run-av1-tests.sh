@@ -28,6 +28,9 @@ send_fps() { # send_fps <side>: the side's best send frame rate over its "video 
     grep -o -E "video stats \($1\): send [A-Za-z0-9]+ \([A-Za-z0-9]+\) [0-9]+x[0-9]+, [0-9.]+ fps" "$LOG" \
         | sed -E 's/.* ([0-9.]+) fps$/\1/' | sort -n | tail -1 | cut -d. -f1
 }
+send_size() { # send_size <side>: the side's send size in each of its "video stats" lines, one per line
+    grep -o -E "video stats \($1\): send [A-Za-z0-9]+ \([A-Za-z0-9]+\) [0-9]+x[0-9]+" "$LOG" | awk '{print $NF}'
+}
 frames() { # frames <caller|callee>: decoded frames that side received
     local line; line=$(grep -m1 'Video frames:' "$OUT")
     if [ "$1" = caller ]; then echo "$line" | sed -E 's/.*caller received ([0-9]+).*/\1/'; else echo "$line" | sed -E 's/.*callee received ([0-9]+).*/\1/'; fi
@@ -149,6 +152,18 @@ if [ "${AV1_TESTS_STAGE:-}" != "engine-only" ]; then
     check "pin removed" "$(count 'video send codec pin removed (callee)' "$LOG")" "1"
     check "callee's last stats line sends" "$(grep -o 'video stats (callee): send [A-Za-z0-9]*' "$LOG" | tail -1 | awk '{print $NF}')" "H264"
     check "SetLocalDescription calls" "$(count 'Calling SetLocalDescription' "$LOG")" "2"
+
+    # The resolution limit (the debug sheet's "Max resolution"): the caller's 1280x720 camera goes out at 640x360 from
+    # 3 s, at its own size again from 12 s; the callee's stays at 1280x720. No renegotiation.
+    run av1-debug-max-resolution --version 11.0.0 --video --duration 22 \
+        --video-max-resolution caller:3000:360 --video-max-resolution caller:12000:0
+    check "max resolution set" "$(count 'video send max resolution: 640x360 (caller)' "$LOG")" "1"
+    check "max resolution back to the source's size" "$(count 'video send max resolution: default (caller)' "$LOG")" "1"
+    check "caller's first stats line's size" "$(send_size caller | head -1)" "640x360"
+    check "caller's last stats line's size" "$(send_size caller | tail -1)" "1280x720"
+    check "callee's sizes" "$(send_size callee | sort -u | tr '\n' ' ' | sed 's/ $//')" "1280x720"
+    check "SetLocalDescription calls" "$(count 'Calling SetLocalDescription' "$LOG")" "2"
+    check_ge "frames received by the callee" "$(frames callee)" 200
 
     # Two devices with different H264 levels (the callee lists 4.1, the caller 3.1), as an iPhone and a simulator do:
     # forcing H264 must pin on both sides, although a negotiated H264 then differs in level from the sender's own.
