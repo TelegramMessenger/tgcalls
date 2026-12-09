@@ -805,12 +805,14 @@ Both group engines receive AV1 and send it, for the in-app screen share only, in
 (`GroupInstanceDescriptor::av1ScreencastLayers`, `GroupAv1ScreencastLayers`). The rules below are
 `GroupInstanceCustomImpl`'s; how `GroupInstanceReferenceImpl` does the same through PeerConnection is its own bullet.
 
-- **Every** (the default, what the app sends): both layers in AV1, as WebRTC's own AV1 simulcast with L1T3 on each:
+- **Every** (the descriptor's default; what the iOS app sent until 2026-12-09, Top since): both layers in AV1, as
+  WebRTC's own AV1 simulcast with L1T3 on each:
   the shape Jitsi's AV1 path switches between. The production bridge does not take that path yet and forwards only the
   low layer (below), so the app does not ship this until the server maps the Dependency Descriptor.
 - **Single**: one layer at full quality, AV1 as the sender's own codec. A receiver without AV1 sees nothing of the
   share.
-- **Top**: the top of two layers in AV1, the 240p layer in H264, so a receiver without AV1 still sees the screen. Jitsi
+- **Top** (what the iOS app asks for since 2026-12-09, `OngoingGroupCallAv1ScreencastLayersTop`, still behind its Debug
+  switch): the top of two layers in AV1, the 240p layer in H264, so a receiver without AV1 still sees the screen. Jitsi
   can't forward it: its `VideoParser` keeps one codec parser per sender and its `AdaptiveSourceProjection` one projection
   context per source, and both are replaced whenever a packet's codec differs from the last one's, so with the two layers
   interleaved a viewer gets only keyframes (3–5 a second on the test servers, which map the descriptor; on production
