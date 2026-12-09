@@ -34,7 +34,9 @@ Av1CallSettings Av1CallSettingsFromCustomParameters(const std::map<std::string, 
     Av1CallSettings settings;
     settings.offerAv1 = getCustomParameterBoolDefaultTrue(customParameters, "video_av1");
     settings.sendAv1 = getCustomParameterBoolDefaultTrue(customParameters, "video_av1_send");
+#if !TGCALLS_AV1_DECODE_ONLY
     settings.deviceMaySendAv1 = cpuCanEncodeAv1 || getCustomParameterBool(customParameters, "video_av1_send_any_device");
+#endif
 #if TGCALLS_ALLOW_TEST_KNOBS
     if (getCustomParameterBool(customParameters, "video_av1_test_device_incapable")) {
         settings.deviceMaySendAv1 = false;

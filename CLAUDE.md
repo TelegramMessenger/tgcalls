@@ -668,9 +668,13 @@ else with WebRTC's dav1d decoder. The decoder is chosen once, at creation; there
 dav1d at runtime.
 
 - **The factories are opt-in.** `PlatformInterface::makeVideoEncoderFactoryWithAv1(preferHardware, allowAv1Encoding)`,
-  `makeVideoDecoderFactoryWithAv1()` and `canEncodeAv1Realtime()` are non-pure with AV1-free defaults; only the Darwin
-  and fake platforms override them, under `TGCALLS_ENABLE_AV1`. Every other engine, and Android, desktop and UWP, keep
+  `makeVideoDecoderFactoryWithAv1()` and `canEncodeAv1Realtime()` are non-pure with AV1-free defaults; only the Darwin,
+  desktop and fake platforms override them, under `TGCALLS_ENABLE_AV1`. Every other engine, and Android and UWP, keep
   their factories. `DarwinInterface::supportsEncoding(AV1)` stays false.
+- **Decode-only builds** (`TGCALLS_AV1_DECODE_ONLY`, Telegram Desktop: dav1d through `DesktopInterface` on Windows and
+  Linux, Darwin's decoder factory on macOS) have no SVT-AV1: `CreateSvtAv1Encoder()` is the refusing encoder,
+  `canEncodeAv1Realtime()` is false and `video_av1_send_any_device` is ignored. Such a device offers and decodes AV1,
+  in private calls and as a group call viewer, and never sends it.
 - **AV1 is appended last** (`av1/Av1VideoCodecFactories`), so the codecs before it keep their payload types.
 - **Both AV1 factories, encoder and decoder, list every format with the SDP parser's fmtp defaults**
   (`WithSdpDefaultParameters`, mirroring `BackfillCodecParameters` in `pc/webrtc_sdp.cc`: VP9 `profile-id`, H264

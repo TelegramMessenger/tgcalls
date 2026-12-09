@@ -20,12 +20,15 @@
 
 #include "av1/Av1Obu.h"
 
+#if !TGCALLS_AV1_DECODE_ONLY
 #include "svt-av1/EbSvtAv1Enc.h"
+#endif
 
 namespace tgcalls {
 
 namespace {
 
+#if !TGCALLS_AV1_DECODE_ONLY
 // Starting values; the device check tunes them. SVT-AV1 enables presets up to M12 in real-time mode.
 constexpr int8_t kPreset = 11;
 // SVT-AV1 takes a parallelism level (1-6), not a thread count.
@@ -368,6 +371,7 @@ private:
     int64_t _pts = 0;
     bool _needsKeyframe = true;
 };
+#endif
 
 class RefusingAv1Encoder final : public webrtc::VideoEncoder {
 public:
@@ -396,7 +400,11 @@ public:
 } // namespace
 
 std::unique_ptr<webrtc::VideoEncoder> CreateSvtAv1Encoder() {
+#if TGCALLS_AV1_DECODE_ONLY
+    return CreateRefusingAv1Encoder();
+#else
     return std::make_unique<SvtAv1Encoder>();
+#endif
 }
 
 std::unique_ptr<webrtc::VideoEncoder> CreateRefusingAv1Encoder() {

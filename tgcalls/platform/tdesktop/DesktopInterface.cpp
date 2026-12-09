@@ -11,6 +11,10 @@
 #include "modules/video_coding/codecs/h264/win/h264_mf_factory.h"
 #endif
 
+#if TGCALLS_ENABLE_AV1
+#include "av1/Av1VideoCodecFactories.h"
+#endif
+
 namespace tgcalls {
 
 std::unique_ptr<webrtc::VideoEncoderFactory> DesktopInterface::makeVideoEncoderFactory(bool preferHardwareEncoding, bool isScreencast) {
@@ -28,6 +32,17 @@ std::unique_ptr<webrtc::VideoDecoderFactory> DesktopInterface::makeVideoDecoderF
 	return webrtc::CreateBuiltinVideoDecoderFactory();
 #endif
 }
+
+#if TGCALLS_ENABLE_AV1
+std::unique_ptr<webrtc::VideoEncoderFactory> DesktopInterface::makeVideoEncoderFactoryWithAv1(bool preferHardwareEncoding, bool allowAv1Encoding) {
+	return WrapEncoderFactoryWithAv1(makeVideoEncoderFactory(preferHardwareEncoding, false), allowAv1Encoding);
+}
+
+std::unique_ptr<webrtc::VideoDecoderFactory> DesktopInterface::makeVideoDecoderFactoryWithAv1() {
+	// Composed as on Darwin: a decoder factory listing AV1 bare (dav1d), with the SDP defaults added on top.
+	return WrapDecoderFactoryWithSdpDefaults(WrapDecoderFactoryWithDav1d(makeVideoDecoderFactory()));
+}
+#endif
 
 webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> DesktopInterface::makeVideoSource(webrtc::Thread *signalingThread, webrtc::Thread *workerThread) {
 	const auto videoTrackSource = webrtc::scoped_refptr<VideoCapturerTrackSource>(
