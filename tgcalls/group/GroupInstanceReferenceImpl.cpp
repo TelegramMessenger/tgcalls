@@ -3136,7 +3136,7 @@ private:
     bool _allowAv1ScreencastSending = false;
     GroupAv1ScreencastLayers _av1ScreencastLayers = GroupAv1ScreencastLayers::Every;
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
-    bool _av1TestEncoderFails = false;
+    [[maybe_unused]] bool _av1TestEncoderFails = false;
 #endif
     // From the join response: the SFU's video payload types (whether it lists AV1) and, for an AV1 share, the
     // Dependency Descriptor's header extension ID (groupDependencyDescriptorExtensionId; 0: none, also without AV1).
