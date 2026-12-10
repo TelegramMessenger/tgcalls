@@ -17,8 +17,8 @@ extern "C" {
 #include <bitset>
 #include <climits>
 #include <cstdint>
+#include <iterator>
 #include <optional>
-#include <set>
 #include <sstream>
 
 // A port of the engine's AudioStreamingPart, AudioStreamingPartInternal and AudioStreamingPartPersistentDecoder
@@ -27,7 +27,7 @@ extern "C" {
 // differently and gives other samples), so the packets go to libopus set up as that wrapper does, and are trimmed as FFmpeg's
 // decode layer trims them. Differences: a channel id the stream does not have reads as unmapped (the engine read past its buffer),
 // at most a part's first second is read (what the core keeps of a segment), a part larger than a listener downloads (128 KiB) is
-// refused, and one whose map names more ssrcs than the core keeps of a segment (32) has no audio.
+// refused, and only the first 32 ssrcs in ascending order with mapped audio are kept, as by the core.
 
 namespace broadcast_media {
 
@@ -390,7 +390,7 @@ struct Mapping {
 };
 
 // AudioStreamingPartState::updateCurrentMapping.
-void updateMapping(std::vector<Mapping> &mapping, uint32_t ssrc, int32_t channel) {
+void updateMapping(std::vector<Mapping> &mapping, uint32_t ssrc, int32_t channel, int channels) {
     for (int i = (int)mapping.size() - 1; i >= 0; i--) {
         Mapping const &entry = mapping[(size_t)i];
         if (entry.ssrc == ssrc && entry.channel == channel) {
@@ -399,16 +399,9 @@ void updateMapping(std::vector<Mapping> &mapping, uint32_t ssrc, int32_t channel
             mapping.erase(mapping.begin() + i);
         }
     }
-    mapping.push_back(Mapping{ssrc, channel});
-}
-
-std::optional<int32_t> mappedChannel(std::vector<Mapping> const &mapping, uint32_t ssrc) {
-    for (auto const &entry : mapping) {
-        if (entry.ssrc == ssrc) {
-            return entry.channel;
-        }
+    if (channel >= 0 && channel < channels) {
+        mapping.push_back(Mapping{ssrc, channel});
     }
-    return std::nullopt;
 }
 
 } // namespace
@@ -439,69 +432,51 @@ std::optional<DecodedListenerAudio> decodeListenerAudio(const uint8_t *data, siz
     }
     result.durationMs = part->durationMs;
 
-    std::set<uint32_t> ssrcs;
-    for (auto const &update : part->updates) {
-        ssrcs.insert(update.ssrc);
-        if (ssrcs.size() > broadcast_audio::Core::kMaxChannelsPerSegment) {
-            return result;
-        }
-    }
-    struct Accumulated {
-        std::vector<int16_t> samples;
-        size_t first = SIZE_MAX;
-        size_t end = 0;
-    };
-    std::map<uint32_t, Accumulated> accumulated;
-    for (uint32_t ssrc : ssrcs) {
-        accumulated[ssrc];
-    }
-
     ListenerAudioCodec codec;
     if (!codec.open(part->codecParameters())) {
         return result;
     }
     PcmReader reader(*part, codec);
     std::vector<Mapping> mapping;
+    std::map<uint32_t, SsrcAudio> accumulated;
     std::vector<int16_t> pcm;
     int frameIndex = 0;
     size_t position = 0;
     while (frameIndex < kMaxFrames) {
         for (auto const &update : part->updates) {
             if (update.frameIndex == frameIndex) {
-                updateMapping(mapping, update.ssrc, update.channelId);
+                updateMapping(mapping, update.ssrc, update.channelId, codec.channels);
             }
         }
         const auto read = reader.read(pcm);
         if (read.samples <= 0) {
             break;
         }
-        for (auto &it : accumulated) {
-            Accumulated &entry = it.second;
-            entry.samples.resize(position + (size_t)read.samples, 0);
-            const auto channel = mappedChannel(mapping, it.first);
-            if (!channel || *channel < 0 || *channel >= read.channels) {
-                continue;
+        for (auto const &entry : mapping) {
+            auto it = accumulated.find(entry.ssrc);
+            if (it == accumulated.end()) {
+                if (accumulated.size() == broadcast_audio::Core::kMaxChannelsPerSegment) {
+                    const auto last = std::prev(accumulated.end());
+                    if (entry.ssrc > last->first) {
+                        continue;
+                    }
+                    accumulated.erase(last);
+                }
+                it = accumulated.emplace(entry.ssrc, SsrcAudio{entry.ssrc, position, {}}).first;
             }
+            auto &audio = it->second;
+            const size_t offset = position - audio.startSample;
+            audio.samples.resize(offset + (size_t)read.samples, 0);
             for (int j = 0; j < read.samples; j++) {
-                entry.samples[position + (size_t)j] = pcm[(size_t)(*channel + j * read.channels)];
+                audio.samples[offset + (size_t)j] = pcm[(size_t)(entry.channel + j * read.channels)];
             }
-            entry.first = std::min(entry.first, position);
-            entry.end = position + (size_t)read.samples;
         }
         position += (size_t)read.samples;
         frameIndex++;
     }
 
     for (auto &it : accumulated) {
-        Accumulated &entry = it.second;
-        if (entry.first == SIZE_MAX) {
-            continue;
-        }
-        SsrcAudio audio;
-        audio.ssrc = it.first;
-        audio.startSample = entry.first;
-        audio.samples.assign(entry.samples.begin() + (long)entry.first, entry.samples.begin() + (long)entry.end);
-        result.ssrcs.push_back(std::move(audio));
+        result.ssrcs.push_back(std::move(it.second));
     }
     return result;
 }

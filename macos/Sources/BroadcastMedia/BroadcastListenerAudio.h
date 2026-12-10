@@ -43,8 +43,8 @@ struct DecodedListenerAudio {
 // Decodes one listener-audio part on its own, with a fresh Opus decoder, as the engine does (each of its segments
 // carries its own decoder). Parts may be decoded on any thread, in any order, and again. The channel map follows the
 // part's TG_META: an update for frame f applies before frame f is read and evicts entries with its ssrc or its
-// channel. A part with no channel map, with more than 8 channels or with more than 32 ssrcs in its map has no audio, and
-// at most its first second is decoded. nullopt when the bytes are over 128 KiB or not an Ogg stream with audio;
+// channel. A part with no channel map or more than 8 channels has no audio. At most its first second is decoded;
+// the lowest 32 ssrcs with mapped audio are kept. nullopt when the bytes are over 128 KiB or not an Ogg stream with audio;
 // otherwise what could be decoded.
 std::optional<DecodedListenerAudio> decodeListenerAudio(const uint8_t *data, size_t size);
 
