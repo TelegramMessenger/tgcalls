@@ -185,6 +185,7 @@ struct GroupInstanceDescriptor {
     std::function<void(bool)> onMutedSpeechActivityDetected;
     std::function<std::vector<uint8_t>(std::vector<uint8_t> const &, int64_t, bool, int32_t)> e2eEncryptDecrypt;
     bool isConference{false};
+    // On Android the reference engine leaves playout observation to createAudioDeviceModule when supplied.
     std::function<void(int16_t *, size_t, size_t, uint32_t)> onPlayoutFrame;
     std::function<void(const int16_t *, size_t, size_t, uint32_t)> onCaptureFrame;
     // Every change of whether the transport rtc sends on is ready (ICE and DTLS writable), on the media thread:

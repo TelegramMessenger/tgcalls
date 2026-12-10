@@ -651,6 +651,11 @@ public:
     // fallback after it.
     webrtc::scoped_refptr<WrappedAudioDeviceModule> createAudioDeviceModule(webrtc::TaskQueueFactory *taskQueueFactory) {
         auto onMutedSpeechActivityDetected = _onMutedSpeechActivityDetected;
+#ifdef WEBRTC_ANDROID
+        const auto onPlayoutFrame = _createAudioDeviceModule ? nullptr : _onPlayoutFrame;
+#else
+        const auto &onPlayoutFrame = _onPlayoutFrame;
+#endif
 #ifdef WEBRTC_IOS
         bool disableRecording = _disableAudioInput;
         bool enableSystemMute = _enableSystemMute;
@@ -676,7 +681,7 @@ public:
             }
             const auto module = _createWrappedAudioDeviceModule
                 ? result
-                : withAudioFrameObserver(result, _onPlayoutFrame, _onCaptureFrame);
+                : withAudioFrameObserver(result, onPlayoutFrame, _onCaptureFrame);
             if (module->Init() == 0) {
                 return PlatformInterface::SharedInstance()->wrapAudioDeviceModule(module);
             } else {
