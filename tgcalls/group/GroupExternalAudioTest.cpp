@@ -1,8 +1,12 @@
 #include "group/GroupExternalAudio.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+
+#include "modules/audio_processing/audio_buffer.h"
 
 namespace {
 
@@ -129,6 +133,31 @@ void testAnOddByteCountIsIgnored() {
     CHECK_TRUE(buffer.empty());
 }
 
+void testScreenAudioMixesAtTheCaptureRate() {
+    for (const int rate : {16000, 32000, 48000}) {
+        const size_t frames = rate / 100;
+        webrtc::AudioBuffer capture(rate, 2, rate, 2, rate, 2);
+        webrtc::Mutex mutex;
+        std::vector<float> external(480 + 240, 1000.f);
+        tgcalls::AudioInjectionPostProcessor injection(&external, &mutex);
+        webrtc::CustomProcessing &processor = injection;
+        processor.Initialize(rate, 2);
+
+        for (int block = 0; block < 3; ++block) {
+            std::fill_n(capture.channels()[0], frames, 200.f);
+            std::fill_n(capture.channels()[1], frames, -300.f);
+            processor.Process(&capture);
+            CHECK_TRUE(external.size() == (block == 0 ? 240 : 0));
+            for (size_t channel = 0; channel < 2; ++channel) {
+                const float mic = (channel == 0 ? 200.f : -300.f);
+                const auto *audio = capture.channels()[channel];
+                CHECK_TRUE(std::abs(audio[frames / 4] - mic - (block < 2 ? 1000.f : 0.f)) < 1.f);
+                CHECK_TRUE(std::abs(audio[3 * frames / 4] - mic - (block == 0 ? 1000.f : 0.f)) < 1.f);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -137,6 +166,7 @@ int main() {
     testAtMostTwoSecondsAreKeptNewestFirst();
     testAnOddByteCountIsIgnored();
     testTheLevelIsThePeakOverAboutAHundredMilliseconds();
+    testScreenAudioMixesAtTheCaptureRate();
     if (g_failures == 0) {
         std::printf("PASS group_external_audio_test\n");
         return 0;

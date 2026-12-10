@@ -1,9 +1,11 @@
 #include "group/GroupExternalAudio.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "common_audio/include/audio_util.h"
+#include "common_audio/resampler/push_sinc_resampler.h"
 #include "modules/audio_processing/audio_buffer.h"
 
 namespace tgcalls {
@@ -102,34 +104,51 @@ AudioInjectionPostProcessor::~AudioInjectionPostProcessor() {
 }
 
 void AudioInjectionPostProcessor::Initialize(int sample_rate_hz, int num_channels) {
+    _resampler.reset();
+    _resamplerNeedsFlush = false;
 }
 
 void AudioInjectionPostProcessor::Process(webrtc::AudioBuffer *buffer) {
-    if (!buffer) {
-        return;
-    }
-    if (buffer->num_channels() != 1) {
+    if (!buffer || !_externalAudioSamples || !_externalAudioSamplesMutex) {
         return;
     }
 
-    if (_externalAudioSamplesMutex && _externalAudioSamples) {
-        _externalAudioSamplesMutex->Lock();
-        if (!_externalAudioSamples->empty()) {
-            float *bufferData = buffer->channels()[0];
-            int takenSamples = 0;
-            for (int i = 0; i < _externalAudioSamples->size() && i < buffer->num_frames(); i++) {
-                float sample = (*_externalAudioSamples)[i];
-                sample += bufferData[i];
-                sample = std::min(sample, 32768.f);
-                sample = std::max(sample, -32768.f);
-                bufferData[i] = sample;
-                takenSamples++;
-            }
-            if (takenSamples != 0) {
-                _externalAudioSamples->erase(_externalAudioSamples->begin(), _externalAudioSamples->begin() + takenSamples);
-            }
+    std::array<float, 480> input;
+    size_t count;
+    {
+        webrtc::MutexLock lock(_externalAudioSamplesMutex);
+        count = std::min(input.size(), _externalAudioSamples->size());
+        if (count) {
+            std::copy_n(_externalAudioSamples->begin(), count, input.begin());
+            _externalAudioSamples->erase(_externalAudioSamples->begin(), _externalAudioSamples->begin() + count);
         }
-        _externalAudioSamplesMutex->Unlock();
+    }
+    if (!count) {
+        if (_resamplerNeedsFlush) {
+            input.fill(0.f);
+            _resampler->Resample(input.data(), input.size(), _resampled.data(), _resampled.size());
+            _resamplerNeedsFlush = false;
+        }
+        return;
+    }
+
+    const float *samples = input.data();
+    const auto frames = buffer->num_frames();
+    if (frames != input.size()) {
+        if (!_resampler || _resampled.size() != frames) {
+            _resampler = std::make_unique<webrtc::PushSincResampler>(input.size(), frames);
+            _resampled.resize(frames);
+        }
+        std::fill(input.begin() + count, input.end(), 0.f);
+        count = _resampler->Resample(input.data(), input.size(), _resampled.data(), frames);
+        _resamplerNeedsFlush = true;
+        samples = _resampled.data();
+    }
+    for (size_t channel = 0; channel < buffer->num_channels(); ++channel) {
+        float *data = buffer->channels()[channel];
+        for (size_t i = 0; i < count; ++i) {
+            data[i] = std::clamp(data[i] + samples[i], -32768.f, 32768.f);
+        }
     }
 }
 

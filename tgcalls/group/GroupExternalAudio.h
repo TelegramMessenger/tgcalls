@@ -3,11 +3,16 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "FakeAudioDeviceModule.h"
 #include "api/audio/audio_processing.h"
 #include "rtc_base/synchronization/mutex.h"
+
+namespace webrtc {
+class PushSincResampler;
+}
 
 namespace tgcalls {
 
@@ -58,6 +63,9 @@ private:
 
     std::vector<float> *_externalAudioSamples = nullptr;
     webrtc::Mutex *_externalAudioSamplesMutex = nullptr;
+    std::unique_ptr<webrtc::PushSincResampler> _resampler;
+    std::vector<float> _resampled;
+    bool _resamplerNeedsFlush = false;
 };
 
 } // namespace tgcalls
