@@ -47,6 +47,10 @@ constexpr int64_t kPauseAfterEmptyPollsMs = 2000;
 // whenever the compositor is mid-deposit, which this capturer reports as a pause.
 constexpr int kNumBuffers = 2;
 
+// How many converted frames can be in the hands of the encoders at once. One more than
+// that is dropped, rather than memory growing for as long as they stay behind.
+constexpr size_t kMaxBuffers = 16;
+
 // Halved while the source is at least twice the target in either direction. Powers of
 // two only, deliberately - see the comment on the constants.
 int Halvings(int width, int height) {
@@ -73,7 +77,8 @@ std::pair<int, int> CappedSize(int width, int height) {
 
 UwpScreenCapturer::UwpScreenCapturer(
 	std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink, GraphicsCaptureItem item)
-: _sink(sink),
+: buffer_pool_(/*zero_initialize=*/false, kMaxBuffers),
+_sink(sink),
 item_(item) {
 }
 
@@ -379,7 +384,9 @@ void UwpScreenCapturer::DeliverPendingFrame() {
 
 	webrtc::scoped_refptr<webrtc::NV12Buffer> buffer = buffer_pool_.CreateNV12Buffer(width, height);
 	if (buffer == nullptr) {
-		buffer = webrtc::NV12Buffer::Create(width, height);
+		// The pool is full: whoever receives the frames is not keeping up.
+		RTC_LOG(LS_WARNING) << "Dropping a frame, all the buffers are in use.";
+		return;
 	}
 
 	D3D11_MAPPED_SUBRESOURCE map_info;
@@ -628,7 +635,7 @@ int UwpScreenCapturer::maxFps() const {
 void UwpScreenCapturer::stop() {
 	// Detach everything up front: this also runs from the destructor, where a throwing
 	// WinRT call would terminate, and where a half-torn-down capturer is not an option.
-	auto const timer = std::move(repeatingTimer_);
+	auto timer = std::move(repeatingTimer_);
 	auto const controller = std::move(queueController_);
 	auto const queue = std::move(queue_);
 	auto const session = std::move(session_);
@@ -659,6 +666,10 @@ void UwpScreenCapturer::stop() {
 		if (timer != nullptr) {
 			timer.Stop();
 			timer.Tick(tick);
+
+			// Released while its queue still runs: shutting the queue down is asynchronous,
+			// and a timer that outlives it crashes as it goes.
+			timer = nullptr;
 		}
 
 		if (session != nullptr) {
