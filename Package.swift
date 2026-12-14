@@ -13,11 +13,12 @@ let package = Package(
     ],
     dependencies: [
         .package(name: "CallsMediaIsolation", path: "../../packages/CallsMediaIsolation"),
+        .package(name: "rnoise", path: "../telegram-ios/third-party/rnnoise"),
     ],
     targets: [
         .target(
             name: "TgVoipWebrtc",
-            dependencies: [.product(name: "CallsRemoteVideoClient", package: "CallsMediaIsolation")],
+            dependencies: [.product(name: "CallsRemoteVideoClient", package: "CallsMediaIsolation"), .product(name: "rnoise", package: "rnoise")],
             path: ".",
             exclude: ["Tests",
                       "tools",
