@@ -40,6 +40,8 @@ let package = Package(
                       "tgcalls/group/GroupOpusDredTest.cpp",
                       "tgcalls/group/GroupReferenceLevelsTest.cpp",
                       "tgcalls/group/GroupAv1DecisionTest.cpp",
+                      "tgcalls/group/VideoFrameTimingStatsTest.cpp",
+                      "tgcalls/group/SteadyVideoJitterTimingTest.cpp",
                       "README.md",
                       "tgcalls/platform/android",
                       "tgcalls/platform/tdesktop",

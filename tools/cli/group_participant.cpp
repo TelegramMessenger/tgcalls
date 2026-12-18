@@ -88,6 +88,41 @@ int32_t GroupSineRecorder::WaitForUs() {
 bool GroupNoOpRenderer::Render(const tgcalls::AudioFrame&) { return true; }
 
 // ---------------------------------------------------------------------------
+// GroupPlayoutMeter
+// ---------------------------------------------------------------------------
+
+bool GroupPlayoutMeter::Render(const tgcalls::AudioFrame& frame) {
+    // num_samples is the interleaved total (AudioTransport's nSamplesOut).
+    double sumOfSquares = 0.0;
+    for (size_t i = 0; i < frame.num_samples; ++i) {
+        const double sample = frame.audio_samples[i];
+        sumOfSquares += sample * sample;
+    }
+    const int64_t bucket = (int64_t)(groupElapsed() * 10.0);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& entry = buckets_[bucket];
+    entry.first += sumOfSquares;
+    entry.second += frame.num_samples;
+    return true;
+}
+
+double GroupPlayoutMeter::rms(double fromSeconds, double toSeconds) const {
+    const int64_t from = (int64_t)std::ceil(fromSeconds * 10.0);
+    const int64_t to = (int64_t)std::floor(toSeconds * 10.0);
+    double sumOfSquares = 0.0;
+    uint64_t samples = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = buckets_.lower_bound(from); it != buckets_.end() && it->first < to; ++it) {
+        sumOfSquares += it->second.first;
+        samples += it->second.second;
+    }
+    if (samples == 0) {
+        return -1.0;
+    }
+    return std::sqrt(sumOfSquares / (double)samples);
+}
+
+// ---------------------------------------------------------------------------
 // SimpleRequestMediaChannelDescriptionTask
 // ---------------------------------------------------------------------------
 
@@ -282,6 +317,7 @@ void setRequestedVideoMaxQuality(tgcalls::VideoChannelDescription::Quality quali
 
 GroupScreencastOptions gGroupScreencast;
 GroupDredOptions gGroupDred;
+GroupVolumeOptions gGroupVolume;
 
 ParticipantState::~ParticipantState() {
     stopScreencastAudio(this);
@@ -368,6 +404,9 @@ void requestVideoFromEndpoints(
         } else {
             desc.maxQuality = tgcalls::VideoChannelDescription::Quality::Full;
             desc.minQuality = tgcalls::VideoChannelDescription::Quality::Full;
+        }
+        if (gGroupScreencast.sharers.count(remoteId) > 0) {
+            desc.minPlayoutDelayMs = gGroupScreencast.minPlayoutDelayMs;
         }
 
         tgcalls::MediaSsrcGroup simGroup;
@@ -512,7 +551,8 @@ std::unique_ptr<ParticipantState> createParticipant(
     std::string tag = "P" + std::to_string(id);
 
     auto recorder = std::make_shared<GroupSineRecorder>(tone);
-    auto renderer = std::make_shared<GroupNoOpRenderer>();
+    auto renderer = std::make_shared<GroupPlayoutMeter>();
+    state->playout = renderer;
 
     ParticipantState* statePtr = state.get();
     GoInt sfuH = sfuHandle;
@@ -601,6 +641,7 @@ std::unique_ptr<ParticipantState> createParticipant(
     descriptor.allowAv1ScreencastSending = gGroupScreencast.allowAv1;
     descriptor.av1ScreencastLayers = gGroupScreencast.av1Layers;
     descriptor.av1TestEncoderFails = gGroupScreencast.av1TestEncoderFails;
+    descriptor.videoJitterTiming = gGroupScreencast.videoJitterTiming;
 
     // Video configuration
     if (video) {

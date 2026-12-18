@@ -43,7 +43,11 @@ std::vector<ScreencastLayerParameters> iosScreencastLayerParameters(int layerCou
 
 // The field trials of the in-app screencast's connections on the reference engine (its PeerConnection
 // factory's own FieldTrialsView): for "WebRTC-Bwe-ProbingConfiguration", periodic ALR probes stop once the
-// estimate is within 10% of the cap. Empty for any other key. Both engines turn periodic ALR probing on
+// estimate is within 10% of the cap; for "WebRTC-Video-Pacing", video is paced at 2.5 times the target and
+// the pacer's queue is emptied within 150 ms (the share is kRealtimeVideo, so WebRTC's screenshare ALR
+// pacing does not apply); for "WebRTC-CongestionWindow", a full congestion window lowers the target bitrate
+// instead of dropping frames (test: group_reference_field_trials_test). Empty for any other key. The custom
+// engine reads neither. Both engines turn periodic ALR probing on
 // for these connections (webrtc::MediaConfig::video.periodic_alr_bandwidth_probing): a still screen sends
 // well below its estimate, and without probes an estimate that a failed start-up probe or one delay spike
 // left low stays low for the whole share. CustomImpl's field trials are the process's, so it probes at

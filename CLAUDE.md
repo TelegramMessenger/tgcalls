@@ -360,6 +360,47 @@ For group-churn: success = all churn cycles complete without crash/hang AND base
   and the same late unmute with NO prior renegotiation
   (`--participants 1 --reference-participants 1 --mute-participants 0 --unmute-after 8`) also passes
   either way — which is what pins the cause to the renegotiation rather than to the lateness.
+- `--peer-volume I:V[:MS]` — group mode, repeatable: participant I sets every other participant's audio SSRC to volume
+  V (`GroupInstanceInterface::setVolume`, the app's per-participant volume, 0–10; the app's range is about 0–2) MS ms
+  after everyone connected, or with no MS (0) right after the participants are created, before any engine knows those
+  SSRCs (the app sets volumes from the participant list). Each participant's playout is measured (`GroupPlayoutMeter`,
+  RMS per 100 ms) and validation prints `Playout volume: P<I> at V from MS ms: RMS … against … at volume 1, ratio R`:
+  R must be V within max(0.05, 10% of V). Volume 1 is what I played before its first change when that change is timed,
+  else the mean of the participants that changed nothing (so a change at 0 needs one). A timed change needs 3 s of the
+  run before and after it; it cannot be combined with `--network-scenario`, `--unmute-after`, `--mute-participants`,
+  `--split` or `--video-quality-switch`. Every sender plays the same 440 Hz tone, so use two participants, or a timed
+  change, which compares a listener with itself. The reported levels are measured before the volume, so `Audio levels
+  heard` stays as it was even at volume 0. The regression test for the reference engine's `setVolume`, a no-op until
+  2026-12-09: `--participants 0 --reference-participants 2 --peer-volume 1:0.5:5000 --duration 10` and `--peer-volume
+  1:0` read ratio 1.00 before the fix, 0.50 and 0.00 after; the custom engine reads them right either way.
+- `--video-min-playout-delay MS` — group mode, with `--video`, `--screencast-participants` and the default video feed
+  (not `--video-via-capture*`): every receiver requests the sharers' channels with `VideoChannelDescription::
+  minPlayoutDelayMs` MS (the app's debug smooth screen share; cameras keep 0). Each frame of `FakeVideoTrackSource`
+  carries its capture time (`tools/cli/video_capture_stamp.h`) and each sink the median capture-to-sink time of the
+  frames it read from 2 s after its first; validation prints `Video playout delay: P<receiver> from <sender>[ (screen)]:
+  median N ms over K stamped frames` and needs a share at 0.75 × MS or more and a camera below that, with 20 frames
+  each. Not MS itself: WebRTC releases a frame for decoding its expected decode time plus a 10 ms render delay before
+  its render time, and the sink sees it after decoding. With `--video-rerequest` or `--network-scenario`, which hold
+  the downlink back themselves, the cameras' medians are printed unbounded. Measured 2026-12-09 at 300: shares 271–301
+  ms on both engines and mixed, cameras 3–55, shares without the delay 5–47; under `--video-rerequest`'s 150 ms
+  downlink delay shares ~450 and cameras ~200, and every re-request applies the delay again (the engines' log lines,
+  `GroupRef: minimum playout delay 300 ms for endpoint …` / `IncomingVideoChannel: minimum playout delay 300 ms …`).
+- `--video-jitter-timing webrtc|measure|steady` — group mode: `GroupInstanceDescriptor::videoJitterTiming` for every
+  participant (the app's steady video timing; the reference engine only: `group/SteadyVideoJitterTiming.h`, every
+  incoming video's `SteadyVideoTiming #N …` line every 5 s). Pair it with `--video-min-playout-delay 300`, the delay
+  the model assumes. Compare it with a `measure` run started at the same moment, since host load moves latency by
+  seconds from one run to the next, and read the share's sink lines (`GroupRef: video timing for <sharer>`: frames,
+  x2/x3+ gaps, arrival offset jitter). The `Frame scheduled out of order` count alone proves nothing: the steady
+  model's render times only grow, so it reads about 0 whatever the model skipped earlier, silently (fast-forward has
+  no log line). On 2026-12-11, at load ~1000, two such pairs (`--participants 0 --reference-participants 3 --video
+  --screencast-participants 0 --video-min-playout-delay 300 --duration 15`), WebRTC's timing against the steady model:
+  - the share at the sinks: 35 / 22 fps against 36 / 22;
+  - gaps (x2 + x3+): 111 / 75 against 82 / 51;
+  - offset jitter (median window): 327 / 947 ms against 221 / 324;
+  - out-of-order drops: 287 / 72 against 0 / 0.
+
+  Frames arrived 300–980 ms (p50) beyond the fastest path there, more than a 300 ms buffer holds, so those runs show
+  the wiring, not the smoothness.
 - `--mute-participants` / `--unmute-after` in p2p/reflector mode (2026-10-27): index 0 is the
   caller, 1 the callee; the side is muted right after creation and, with `--unmute-after N` (N below
   `--duration`), unmuted at N s, which also writes a `tgcalls_cli: unmuting the muted side(s)` line
@@ -903,9 +944,11 @@ The rules:
   break the L1T3 description: `av1_round_trip_test` decodes T0 alone and T0+T1 and requires the very pictures of the
   full stream.
 - **The AV1 encoder wrapper** (`av1/Av1TopStreamEncoder`) hands SVT-AV1 the stream's settings as AV1 and holds AV1 to
-  **30 fps** itself, dropping frames above it (never one carrying a keyframe request) and rating SVT for 30: a cap on the
-  encoding's `max_framerate` would outlive a fallback, because WebRTC changes that without re-initialising the encoder.
-  An H264 layer keeps the share's up to 60 fps. With a failure callback (Top) it never surfaces an AV1 failure (WebRTC
+  **60 fps**, the share's own rate, itself, dropping frames above it (never one carrying a keyframe request) and rating
+  SVT for at most 60: a cap on the encoding's `max_framerate` would outlive a fallback, because WebRTC changes that
+  without re-initialising the encoder. Until 2026-12-14 the cap was 30, for the software encoder's sake, and a Duo
+  share's AV1 layer went out at exactly 30 fps beside its H264 layer's 57 (`kAv1TopStreamMaxFramerate`); what 60
+  costs the sender's CPU is read from its `VideoSendStream stats` (`encode_usage_perc`). With a failure callback (Top) it never surfaces an AV1 failure (WebRTC
   would move the whole sender to another codec): the stream stops for good and the engine is told; without one
   (Single, Every) it returns the failure.
 - **The production bridge** (Jitsi Videobridge; Telegram's fork, not in this repo) learns header-extension IDs only from

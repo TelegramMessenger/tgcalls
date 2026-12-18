@@ -66,6 +66,19 @@ std::string iosScreencastFieldTrial(std::string const &key) {
     if (key == "WebRTC-Bwe-ProbingConfiguration") {
         return "skip_if_est_larger_than_fraction_of_max:0.9";
     }
+    // M159 paces video at 1.1 times the target with a 2 s queue limit. VideoToolbox overshoots its rate at a
+    // scroll's start, and on the Duo those frames then waited 75-455 ms in the pacer (avg_delay / max_delay of the
+    // top layer), arriving bunched. 2.5 times (goog_cc's factor without send-side estimation) sends a burst out
+    // faster, and the pacer raises its rate further to empty its queue within 150 ms.
+    if (key == "WebRTC-Video-Pacing") {
+        return "factor:2.5,max_delay:150ms";
+    }
+    // M159's default (DropFrame:true) drops up to every second frame while the congestion window is over-full: 19
+    // and 28 frames per share on the Duo (2026-12-14, DroppedFrames.CongestionWindow), each a gap the viewer sees.
+    // DropFrame:false lowers the target bitrate instead (goog_cc's pushback), with the same window and floor.
+    if (key == "WebRTC-CongestionWindow") {
+        return "QueueSize:350,MinBitrate:30000,DropFrame:false";
+    }
     return std::string();
 }
 

@@ -84,6 +84,17 @@ enum class VideoCodecName {
     H264
 };
 
+// How incoming video frames are scheduled for display (group/SteadyVideoJitterTiming.h). WebRtc: WebRTC's own timing
+// model. Measure: WebRTC's model, with the steady model's report on every incoming video in the log every 5 s. Steady:
+// the steady model, which keeps a video's render schedule still while its delays stay inside a 300 ms minimum playout
+// delay. GroupInstanceReferenceImpl only, and only in builds that define TGCALLS_ENABLE_STEADY_VIDEO_TIMING; it applies
+// to every incoming video of the call, cameras included.
+enum class GroupVideoJitterTiming {
+    WebRtc,
+    Measure,
+    Steady
+};
+
 class RequestMediaChannelDescriptionTask {
 public:
     virtual ~RequestMediaChannelDescriptionTask() = default;
@@ -120,6 +131,10 @@ struct VideoChannelDescription {
     std::vector<MediaSsrcGroup> ssrcGroups;
     Quality minQuality = Quality::Thumbnail;
     Quality maxQuality = Quality::Thumbnail;
+    // The least time this channel's frames wait between arriving and being shown (WebRTC's minimum playout delay: the
+    // jitter buffer's target never drops below it). 0: WebRTC's own delay. The iOS app's debug smooth screen share
+    // asks 300 for a screen share's channel.
+    int32_t minPlayoutDelayMs = 0;
 };
 
 struct GroupInstanceStats {
@@ -174,6 +189,8 @@ struct GroupInstanceDescriptor {
     // How it sends AV1: on both of two layers, as WebRTC's AV1 simulcast with L1T3 on each (Every, the default), on the
     // top layer beside an H264 one (Top), or as one AV1 layer (Single).
     GroupAv1ScreencastLayers av1ScreencastLayers{GroupAv1ScreencastLayers::Every};
+    // The iOS app's debug smooth screen share: how incoming video is scheduled (GroupVideoJitterTiming).
+    GroupVideoJitterTiming videoJitterTiming{GroupVideoJitterTiming::WebRtc};
     // The CLI's --av1-test-encoder-fails: that AV1 encoder fails to initialise. Read only in builds with
     // TGCALLS_ALLOW_TEST_KNOBS.
     bool av1TestEncoderFails{false};

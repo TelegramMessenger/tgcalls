@@ -29,7 +29,9 @@ namespace tgcalls {
 // Top: the screen share's encodings name different codecs (setGroupAv1TopLayerCodecs), WebRTC's mixed-codec simulcast.
 //
 // An iOS in-app screen capture's connection also answers iosScreencastFieldTrial's keys (its periodic
-// bandwidth probes stop near the cap); being this factory's own view, it changes no other connection.
+// bandwidth probes stop near the cap, its video is paced at 2.5 times the target with a 150 ms queue limit, and a
+// full congestion window lowers its bitrate instead of dropping frames);
+// being this factory's own view, it changes no other connection.
 //
 // Opus DRED: with `dredReceive` WebRTC-Audio-OpusDred and WebRTC-Audio-OpusGeneratePlc are on, with `dredSend`
 // WebRTC-Audio-Allocation pins the audio at 40 kbit/s (groupOpusDredFieldTrial).

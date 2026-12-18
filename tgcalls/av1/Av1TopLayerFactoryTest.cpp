@@ -190,11 +190,12 @@ void TestSwitchOffIsToday() {
     }
 }
 
+// Top: the low stream H264, the top AV1, both at the share's 60 fps (the engine sets max_framerate 60 on each).
 void TestTwoStreamsTopIsAv1() {
     auto setup = MakeSetup(true);
     auto encoder = setup->factory->Create(webrtc::CreateEnvironment(), H264());
     Collector collector;
-    const auto codec = Simulcast(2, 1280, 720, 30);
+    const auto codec = Simulcast(2, 1280, 720, 60);
     CHECK_TRUE(encoder->InitEncode(&codec, EncoderSettings()) == WEBRTC_VIDEO_CODEC_OK);
     encoder->RegisterEncodeCompleteCallback(&collector);
     SetRates(*encoder, 2, 60.0);
@@ -208,14 +209,14 @@ void TestTwoStreamsTopIsAv1() {
     const auto &top = collector.streams[1];
     std::printf("two streams: low %d images (H264 %d), top %d images (AV1 %d)\n", low.images, low.h264, top.images, top.av1);
     CHECK_TRUE(low.images >= 18 && low.h264 == low.images && low.av1 == 0);
-    CHECK_TRUE(top.images >= 8 && top.images <= 11);
+    CHECK_TRUE(top.images >= 18);
     CHECK_TRUE(top.av1 == top.images && top.h264 == 0);
     CHECK_TRUE(top.lastWidth == 1280 && top.lastHeight == 720);
     CHECK_TRUE(setup->fallbacks == 0);
 }
 
 // Every layer in AV1 (GroupAv1ScreencastLayers::Every): AV1 is the sender's codec, WebRTC's AV1 simulcast (a
-// scalability mode on each encoding), and every stream an AV1 encoder of its own, each at most 30 fps.
+// scalability mode on each encoding), and every stream an AV1 encoder of its own, each at the share's 60 fps.
 void TestEveryStreamIsAv1() {
     auto setup = MakeSetup(true);
     setup->av1TopLayer->setLayers(tgcalls::GroupAv1ScreencastLayers::Every);
@@ -225,7 +226,7 @@ void TestEveryStreamIsAv1() {
         return;
     }
     Collector collector;
-    auto codec = Simulcast(2, 1280, 720, 30);
+    auto codec = Simulcast(2, 1280, 720, 60);
     codec.codecType = webrtc::kVideoCodecAV1;
     CHECK_TRUE(encoder->InitEncode(&codec, EncoderSettings()) == WEBRTC_VIDEO_CODEC_OK);
     encoder->RegisterEncodeCompleteCallback(&collector);
@@ -239,10 +240,10 @@ void TestEveryStreamIsAv1() {
     const auto &low = collector.streams[0];
     const auto &top = collector.streams[1];
     std::printf("every stream: low %d images (AV1 %d), top %d images (AV1 %d)\n", low.images, low.av1, top.images, top.av1);
-    CHECK_TRUE(low.images >= 8 && low.images <= 11);
+    CHECK_TRUE(low.images >= 18);
     CHECK_TRUE(low.av1 == low.images && low.h264 == 0);
     CHECK_TRUE(low.lastWidth == 640 && low.lastHeight == 360);
-    CHECK_TRUE(top.images >= 8 && top.images <= 11);
+    CHECK_TRUE(top.images >= 18);
     CHECK_TRUE(top.av1 == top.images && top.h264 == 0);
     CHECK_TRUE(setup->fallbacks == 0);
 }
@@ -460,7 +461,7 @@ void TestFailingAv1StopsTheTopStream() {
     CHECK_TRUE(setup->fallbacks == 1);
 }
 
-// One layer (GroupAv1ScreencastLayers::Single): AV1 is the sender's own codec. Every image AV1, at most 30 fps of 60.
+// One layer (GroupAv1ScreencastLayers::Single): AV1 is the sender's own codec. Every image AV1, at the share's 60 fps.
 void TestSingleStreamIsAv1() {
     auto setup = MakeSetup(true);
     setup->av1TopLayer->setLayers(tgcalls::GroupAv1ScreencastLayers::Single);
@@ -483,7 +484,7 @@ void TestSingleStreamIsAv1() {
     const auto &stream = collector.streams[0];
     std::printf("single stream: %d images (AV1 %d)\n", stream.images, stream.av1);
     CHECK_TRUE(collector.streams.size() == 1);
-    CHECK_TRUE(stream.images >= 8 && stream.images <= 11);
+    CHECK_TRUE(stream.images >= 18);
     CHECK_TRUE(stream.av1 == stream.images && stream.h264 == 0);
     CHECK_TRUE(stream.keyframes >= 1);
     CHECK_TRUE(stream.lastWidth == 1280 && stream.lastHeight == 720);

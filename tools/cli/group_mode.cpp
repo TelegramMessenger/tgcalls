@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -45,6 +46,47 @@ int runGroupMode(int customParticipants, int referenceParticipants, int duration
     if (unmuteAfterSeconds > 0 && !networkScenario.empty()) {
         fprintf(stderr, "Error: --unmute-after cannot be combined with --network-scenario\n");
         return 1;
+    }
+
+    // --video-min-playout-delay measures each frame's capture time, which only FakeVideoTrackSource's frames carry.
+    if (gGroupScreencast.minPlayoutDelayMs > 0 &&
+        (!video || gGroupScreencast.sharers.empty() || videoFeed != VideoFeed::Source)) {
+        fprintf(stderr, "Error: --video-min-playout-delay needs --video, --screencast-participants and the default "
+                        "video feed (not --video-via-capture*)\n");
+        return 1;
+    }
+
+    // --peer-volume owns the run's timeline (its own branch below) and compares what each listener plays before and
+    // after a change, so nothing else may change what they play meanwhile.
+    if (!gGroupVolume.changes.empty()) {
+        if (!networkScenario.empty() || unmuteAfterSeconds > 0 || !mutedParticipants.empty() || !split.role.empty() ||
+            gGroupScreencast.qualitySwitchMs > 0) {
+            fprintf(stderr, "Error: --peer-volume cannot be combined with --network-scenario, --unmute-after, "
+                            "--mute-participants, --split or --video-quality-switch\n");
+            return 1;
+        }
+        std::set<std::pair<int, int>> times;
+        for (const auto& change : gGroupVolume.changes) {
+            if (change.participant < 0 || change.participant >= participants) {
+                fprintf(stderr, "Error: --peer-volume: no participant %d\n", change.participant);
+                return 1;
+            }
+            if (change.volume < 0.0 || change.volume > 10.0) {
+                fprintf(stderr, "Error: --peer-volume: volume %.2f is outside 0-10\n", change.volume);
+                return 1;
+            }
+            // A timed change is measured against at least 2 s of playout before it and 2 s after it.
+            if (change.atMs != 0 && (change.atMs < 3000 || change.atMs > duration * 1000 - 3000)) {
+                fprintf(stderr, "Error: --peer-volume: a change at %d ms needs 3 s of the run before and after it\n",
+                        change.atMs);
+                return 1;
+            }
+            if (!times.insert({change.participant, change.atMs}).second) {
+                fprintf(stderr, "Error: --peer-volume: participant %d has two changes at %d ms\n", change.participant,
+                        change.atMs);
+                return 1;
+            }
+        }
     }
 
     GoInt sfuHandle = 0;
@@ -124,6 +166,28 @@ int runGroupMode(int customParticipants, int referenceParticipants, int duration
             continue;
         }
         states.push_back(std::move(state));
+    }
+
+    // --peer-volume: participant I sets every other participant's audio SSRC to V. When each change was applied, on
+    // the run's clock; changes at 0 ms land here, before any engine has heard of those SSRCs.
+    struct AppliedVolumeChange {
+        GroupPeerVolumeChange change;
+        double appliedAt = -1.0;
+    };
+    std::vector<AppliedVolumeChange> appliedVolumeChanges;
+    auto applyPeerVolume = [&states, &appliedVolumeChanges](const GroupPeerVolumeChange& change) {
+        for (const auto& s : states) {
+            if (s->id != change.participant || !s->instance) continue;
+            for (const auto& peer : states) {
+                if (peer.get() == s.get() || peer->audioSsrc == 0) continue;
+                s->instance->setVolume(peer->audioSsrc, change.volume);
+            }
+            groupLog("Group", "peer-volume: P%d sets every peer to %.2f", s->id, change.volume);
+            appliedVolumeChanges.push_back({change, groupElapsed()});
+        }
+    };
+    for (const auto& change : gGroupVolume.changes) {
+        if (change.atMs == 0) applyPeerVolume(change);
     }
 
     // A split call starts its run once both processes' participants exist.
@@ -249,6 +313,10 @@ int runGroupMode(int customParticipants, int referenceParticipants, int duration
     int qualitySwitchStalled = 0;
     const bool qualitySwitch = video && gGroupScreencast.qualitySwitchMs > 0;
 
+    // --peer-volume's timeline on the run's clock: from everyone connected to the end of the run.
+    double volumeRunStart = 0.0;
+    double volumeRunEnd = 0.0;
+
     // Run for the specified duration, optionally with network scenario.
     if (qualitySwitch) {
         std::set<std::string> sharerEndpoints;
@@ -351,6 +419,22 @@ int runGroupMode(int customParticipants, int referenceParticipants, int duration
         int remaining = std::max(duration - settle, 5);
         groupLog("Group", "running for %d more seconds after the unmute...", remaining);
         std::this_thread::sleep_for(std::chrono::seconds(remaining));
+    } else if (!gGroupVolume.changes.empty()) {
+        volumeRunStart = groupElapsed();
+        std::vector<GroupPeerVolumeChange> timed;
+        for (const auto& change : gGroupVolume.changes) {
+            if (change.atMs != 0) timed.push_back(change);
+        }
+        std::stable_sort(timed.begin(), timed.end(), [](const auto& a, const auto& b) { return a.atMs < b.atMs; });
+        groupLog("Group", "running for %d seconds, %d timed volume change(s)...", duration, (int)timed.size());
+        int elapsedMs = 0;
+        for (const auto& change : timed) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(change.atMs - elapsedMs));
+            elapsedMs = change.atMs;
+            applyPeerVolume(change);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(duration * 1000 - elapsedMs));
+        volumeRunEnd = groupElapsed();
     } else {
         groupLog("Group", "running for %d seconds...", duration);
         std::this_thread::sleep_for(std::chrono::seconds(duration));
@@ -476,6 +560,109 @@ int runGroupMode(int customParticipants, int referenceParticipants, int duration
         printf("Video after quality switch: %d/%d stalled (must be 0)\n", qualitySwitchStalled, qualitySwitchPairs);
         if (qualitySwitchStalled != 0 || qualitySwitchPairs == 0) {
             printf("Result:                 FAILED (video after quality switch)\n");
+            success = false;
+        }
+    }
+    // --peer-volume: what each listener plays after a change, against what it played at volume 1: its own playout
+    // before its first change when that change is timed, else the mean of the listeners that changed nothing.
+    if (!gGroupVolume.changes.empty()) {
+        bool volumesOk = true;
+        const double settled = volumeRunStart + 1.5;
+        const double end = volumeRunEnd - 0.2;
+        double unchangedSum = 0.0;
+        int unchangedCount = 0;
+        for (const auto& s : states) {
+            bool changed = false;
+            for (const auto& applied : appliedVolumeChanges) changed |= applied.change.participant == s->id;
+            const double value = s->playout ? s->playout->rms(settled, end) : -1.0;
+            if (!changed && value >= 0.0) {
+                unchangedSum += value;
+                unchangedCount++;
+            }
+        }
+        if (appliedVolumeChanges.size() != gGroupVolume.changes.size()) {
+            printf("Playout volume: %d of %d change(s) applied\n", (int)appliedVolumeChanges.size(),
+                   (int)gGroupVolume.changes.size());
+            volumesOk = false;
+        }
+        for (const auto& s : states) {
+            std::vector<AppliedVolumeChange> own;
+            for (const auto& applied : appliedVolumeChanges) {
+                if (applied.change.participant == s->id) own.push_back(applied);
+            }
+            if (own.empty()) continue;
+            double reference = -1.0;
+            if (own.front().change.atMs != 0) {
+                reference = s->playout->rms(settled, own.front().appliedAt);
+            } else if (unchangedCount > 0) {
+                reference = unchangedSum / unchangedCount;
+            }
+            for (size_t i = 0; i < own.size(); ++i) {
+                const auto& change = own[i].change;
+                const double from = change.atMs == 0 ? settled : own[i].appliedAt + 1.0;
+                const double to = i + 1 < own.size() ? own[i + 1].appliedAt : end;
+                const double after = s->playout->rms(from, to);
+                const double ratio = reference > 0.0 && after >= 0.0 ? after / reference : -1.0;
+                const double tolerance = std::max(0.05, 0.1 * change.volume);
+                // A tone played at volume 1 reads ~2100 here; below 500 there is nothing to compare against.
+                const bool ok = reference > 500.0 && ratio >= 0.0 && std::fabs(ratio - change.volume) <= tolerance;
+                printf("Playout volume: P%d at %.2f from %d ms: RMS %.0f against %.0f at volume 1, ratio %.2f "
+                       "(want %.2f +- %.2f): %s\n", s->id, change.volume, change.atMs, after, reference, ratio,
+                       change.volume, tolerance, ok ? "ok" : "FAILED");
+                volumesOk &= ok;
+            }
+        }
+        if (!volumesOk) {
+            printf("Result:                 FAILED (peer volume)\n");
+            success = false;
+        }
+    }
+    // --video-min-playout-delay: the sharers' frames wait at least 0.75 * MS from capture to sink (the minimum playout
+    // delay holds them in the jitter buffer), the cameras' less (theirs was not asked for). Medians of the stamped
+    // frames from 2 s after each sink's first frame. Not MS itself: WebRTC hands a frame to the decoder its expected
+    // decode time plus a 10 ms render delay before its render time (VCMTiming), and the sink sees it after decoding,
+    // so a share reads MS less that estimate (on the host 271-301 ms for 300; cameras 20-55, shares without the delay
+    // 5-19).
+    // --video-rerequest and --network-scenario hold the downlink back themselves (150 ms, or a bandwidth cap), so there
+    // the cameras' medians are printed without a bound; the sharers' floor still applies.
+    if (gGroupScreencast.minPlayoutDelayMs > 0) {
+        const int threshold = gGroupScreencast.minPlayoutDelayMs * 3 / 4;
+        const bool boundCameras = !videoRerequest && networkScenario.empty();
+        bool delaysOk = true;
+        int sharePairs = 0;
+        for (const auto& s : states) {
+            std::map<std::string, std::shared_ptr<FakeVideoSink>> sinks;
+            {
+                std::lock_guard<std::mutex> lock(s->videoSinksMutex);
+                sinks = s->videoSinks;
+            }
+            for (const auto& [endpointId, sink] : sinks) {
+                if (endpointId == s->endpointId) continue;
+                int senderId = -1;
+                if (sscanf(endpointId.c_str(), "%d", &senderId) != 1) continue;
+                const bool share = gGroupScreencast.sharers.count(senderId) > 0;
+                size_t frames = 0;
+                const int median = sink->medianCaptureDelayMs(&frames);
+                const bool enough = frames >= 20;
+                if (!share && !boundCameras) {
+                    printf("Video playout delay: P%d from %s: median %d ms over %zu stamped frames, not bounded "
+                           "(the run delays the downlink)\n", s->id, endpointId.c_str(), median, frames);
+                    continue;
+                }
+                const bool ok = enough && (share ? median >= threshold : median < threshold);
+                printf("Video playout delay: P%d from %s%s: median %d ms over %zu stamped frames, want %s %d ms: %s\n",
+                       s->id, endpointId.c_str(), share ? " (screen)" : "", median, frames, share ? ">=" : "<",
+                       threshold, ok ? "ok" : (enough ? "FAILED" : "FAILED (too few frames)"));
+                delaysOk &= ok;
+                sharePairs += share ? 1 : 0;
+            }
+        }
+        if (sharePairs == 0) {
+            printf("Video playout delay: no receiver got a screen share\n");
+            delaysOk = false;
+        }
+        if (!delaysOk) {
+            printf("Result:                 FAILED (video min playout delay)\n");
             success = false;
         }
     }

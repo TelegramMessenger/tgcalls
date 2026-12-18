@@ -924,6 +924,20 @@ int main(int argc, char* argv[]) {
             gGroupScreencast.av1TestEncoderFails = true;
         } else if (std::string(argv[i]) == "--video-quality-switch" && i + 1 < argc) {
             gGroupScreencast.qualitySwitchMs = std::atoi(argv[++i]);
+        } else if (std::string(argv[i]) == "--video-min-playout-delay" && i + 1 < argc) {
+            gGroupScreencast.minPlayoutDelayMs = std::atoi(argv[++i]);
+        } else if (std::string(argv[i]) == "--video-jitter-timing" && i + 1 < argc) {
+            const std::string value = argv[++i];
+            if (value == "webrtc") {
+                gGroupScreencast.videoJitterTiming = tgcalls::GroupVideoJitterTiming::WebRtc;
+            } else if (value == "measure") {
+                gGroupScreencast.videoJitterTiming = tgcalls::GroupVideoJitterTiming::Measure;
+            } else if (value == "steady") {
+                gGroupScreencast.videoJitterTiming = tgcalls::GroupVideoJitterTiming::Steady;
+            } else {
+                fprintf(stderr, "--video-jitter-timing: webrtc, measure or steady\n");
+                return 1;
+            }
         } else if (std::string(argv[i]) == "--dred-loss" && i + 1 < argc) {
             gGroupDred.fixedPacketLossPercent = std::atoi(argv[++i]);
         } else if (std::string(argv[i]) == "--dred-receive") {
@@ -965,6 +979,20 @@ int main(int argc, char* argv[]) {
             networkScenario = argv[++i];
         } else if (std::string(argv[i]) == "--unmute-after" && i + 1 < argc) {
             unmuteAfterSeconds = std::atoi(argv[++i]);
+        } else if (std::string(argv[i]) == "--peer-volume" && i + 1 < argc) {
+            // I:V[:MS]
+            const std::string spec = argv[++i];
+            GroupPeerVolumeChange change;
+            const size_t first = spec.find(':');
+            if (first == std::string::npos) {
+                fprintf(stderr, "Error: --peer-volume takes I:V[:MS], got %s\n", spec.c_str());
+                return 1;
+            }
+            const size_t second = spec.find(':', first + 1);
+            change.participant = std::atoi(spec.substr(0, first).c_str());
+            change.volume = std::atof(spec.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1).c_str());
+            change.atMs = second == std::string::npos ? 0 : std::atoi(spec.substr(second + 1).c_str());
+            gGroupVolume.changes.push_back(change);
         } else if (std::string(argv[i]) == "--mute-participants" && i + 1 < argc) {
             std::string list = argv[++i];
             size_t pos = 0;

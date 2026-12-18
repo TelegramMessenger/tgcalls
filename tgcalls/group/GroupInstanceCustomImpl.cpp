@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <iomanip>
+#include <algorithm>
 
 #include "Instance.h"
 #include "VideoCaptureInterfaceImpl.h"
@@ -17,6 +18,7 @@
 #include "group/ScreencastSendParameters.h"
 #include "group/GroupVideoPayloadTypes.h"
 #include "group/GroupAv1Decision.h"
+#include "group/VideoFrameTimingStats.h"
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
 #include "av1/Av1TopLayerFactory.h"
 #endif
@@ -392,7 +394,32 @@ public:
     }
 
     virtual void OnFrame(const webrtc::VideoFrame& frame) override {
+        std::optional<VideoFrameTimingStats::Report> timingReport;
+        {
+            std::unique_lock<std::mutex> lock{ _mutex };
+            timingReport = _timing.onFrame(frame.rtp_timestamp(), webrtc::TimeMicros());
+            deliverFrame(frame);
+        }
+        if (timingReport) {
+            RTC_LOG(LS_INFO) << "VideoSinkImpl: video timing for " << _endpointId << ": " << timingReport->description();
+        }
+    }
+
+    virtual void OnDiscardedFrame() override {
         std::unique_lock<std::mutex> lock{ _mutex };
+        for (int i = (int)(_sinks.size()) - 1; i >= 0; i--) {
+            auto strong = _sinks[i].lock();
+            if (!strong) {
+                _sinks.erase(_sinks.begin() + i);
+            } else {
+                strong->OnDiscardedFrame();
+            }
+        }
+    }
+
+private:
+    // Under _mutex.
+    void deliverFrame(const webrtc::VideoFrame& frame) {
         int64_t timestamp = webrtc::TimeMillis();
         const int width = frame.video_frame_buffer()->width();
         const int height = frame.video_frame_buffer()->height();
@@ -428,18 +455,7 @@ public:
         }
     }
 
-    virtual void OnDiscardedFrame() override {
-        std::unique_lock<std::mutex> lock{ _mutex };
-        for (int i = (int)(_sinks.size()) - 1; i >= 0; i--) {
-            auto strong = _sinks[i].lock();
-            if (!strong) {
-                _sinks.erase(_sinks.begin() + i);
-            } else {
-                strong->OnDiscardedFrame();
-            }
-        }
-    }
-
+public:
     void addSink(std::weak_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> impl) {
         if (const auto strong = impl.lock()) {
             std::unique_lock<std::mutex> lock{ _mutex };
@@ -468,6 +484,8 @@ private:
     int64_t _lastFrameSizeChangeTimestamp = 0;
     int _lastFrameSizeChangeHeight = 0;
     std::string _endpointId;
+    // Logged every 5 s: where a hitch in this endpoint's video comes from (VideoFrameTimingStats.h).
+    VideoFrameTimingStats _timing;
 
 };
 
@@ -849,6 +867,25 @@ public:
         _requestedMaxQuality = quality;
     }
 
+    int32_t minPlayoutDelayMs() const {
+        return _minPlayoutDelayMs;
+    }
+
+    // VideoChannelDescription::minPlayoutDelayMs: WebRTC's base minimum playout delay of the receive stream every
+    // layer arrives on (the SFU rewrites them to the main SSRC). The stream holds it for the channel's life: M159
+    // creates a receive stream once and reconfigures codecs on it in place (WebRtcVideoReceiveStream).
+    void setMinPlayoutDelayMs(int32_t delayMs) {
+        _minPlayoutDelayMs = delayMs;
+        const uint32_t ssrc = _mainVideoSsrc;
+        const int clamped = std::clamp(delayMs, 0, 10000);
+        bool applied = false;
+        _threads->getWorkerThread()->BlockingCall([&]() {
+            applied = _videoChannel->receive_channel()->SetBaseMinimumPlayoutDelayMs(ssrc, clamped);
+        });
+        RTC_LOG(LS_INFO) << "IncomingVideoChannel: minimum playout delay " << clamped << " ms for endpoint "
+                         << _endpointId << (applied ? "" : ", not applied (no receive stream)");
+    }
+
     void setStats(std::optional<GroupInstanceStats::IncomingVideoStats> stats) {
         _stats = stats;
     }
@@ -877,6 +914,7 @@ private:
 
     VideoChannelDescription::Quality _requestedMinQuality = VideoChannelDescription::Quality::Thumbnail;
     VideoChannelDescription::Quality _requestedMaxQuality = VideoChannelDescription::Quality::Thumbnail;
+    int32_t _minPlayoutDelayMs = 0;
 
     std::optional<GroupInstanceStats::IncomingVideoStats> _stats;
 };
@@ -1085,6 +1123,7 @@ public:
     _allowAv1ScreencastSending(descriptor.allowAv1ScreencastSending),
     _av1ScreencastLayers(descriptor.av1ScreencastLayers),
     _av1TestEncoderFails(descriptor.av1TestEncoderFails),
+    _videoJitterTiming(descriptor.videoJitterTiming),
     _videoCodecPreferences(std::move(descriptor.videoCodecPreferences)),
     _e2eEncryptDecrypt(descriptor.e2eEncryptDecrypt),
     _eventLog(std::make_unique<webrtc::RtcEventLogNull>()),
@@ -1168,6 +1207,9 @@ public:
             &_mainConnectionTrialsToken));
         RTC_LOG(LS_INFO) << "GroupInstanceCustomImpl: Opus DRED "
             << groupOpusDredDescription(_dredFixedPacketLossPercent, _dredReceiveEnabled, _opusDnnWeights);
+        if (_videoJitterTiming != GroupVideoJitterTiming::WebRtc) {
+            RTC_LOG(LS_INFO) << "GroupInstanceCustomImpl: steady video timing is the reference engine's; WebRTC's timing";
+        }
 
         bool takeAudioLevelFromNetwork = _e2eEncryptDecrypt == nullptr;
 
@@ -1756,7 +1798,7 @@ public:
                         encoding.min_bitrate_bps = layers[i].minBitrateBps;
                     }
                     encoding.max_bitrate_bps = layers[i].maxBitrateBps;
-                    // An AV1 top layer runs at most 30 fps: its encoder drops frames (Av1TopStreamEncoder).
+                    // An AV1 top layer runs at most 60 fps: its encoder drops frames above it (Av1TopStreamEncoder).
                     encoding.max_framerate = layers[i].maxFramerate;
                     // Also for a single layer (conference): the top layer is encoded at a video-like size.
                     encoding.scale_resolution_down_by = layers[i].scaleResolutionDownBy;
@@ -3407,10 +3449,19 @@ public:
                     current->second->setRequstedMaxQuality(description.maxQuality);
                     updated = true;
                 }
+                if (current->second->minPlayoutDelayMs() != description.minPlayoutDelayMs) {
+                    current->second->setMinPlayoutDelayMs(description.minPlayoutDelayMs);
+                }
                 continue;
             }
 
             addIncomingVideoChannel(description.audioSsrc, description.userId, videoInformation, description.minQuality, description.maxQuality);
+            if (description.minPlayoutDelayMs != 0) {
+                const auto added = _incomingVideoChannels.find(VideoChannelId(videoInformation.endpointId));
+                if (added != _incomingVideoChannels.end()) {
+                    added->second->setMinPlayoutDelayMs(description.minPlayoutDelayMs);
+                }
+            }
             updated = true;
         }
 
@@ -3561,6 +3612,8 @@ private:
     bool _allowAv1ScreencastSending{false};
     GroupAv1ScreencastLayers _av1ScreencastLayers{GroupAv1ScreencastLayers::Every};
     bool _av1TestEncoderFails{false};
+    // See GroupInstanceDescriptor::videoJitterTiming: the reference engine's alone, logged here when asked for.
+    GroupVideoJitterTiming _videoJitterTiming{GroupVideoJitterTiming::WebRtc};
 #if defined(TGCALLS_ENABLE_AV1) && TGCALLS_ENABLE_AV1
     // The in-app screen share's AV1 top layer: the switch its encoder factory reads (only when allowed), and whether
     // the top layer is AV1 now (decideAv1TopLayer; false again after the AV1 encoder failed).

@@ -18,10 +18,11 @@ namespace tgcalls {
 //   mixed-codec simulcast, which sends each stream with its configured codec: the engine then configures the stream
 //   for H264, which recreates the encoder. An H264 image on the AV1-configured stream would go out as AV1.
 //
-// While AV1 encodes, the stream runs at most kAv1TopStreamMaxFramerate (software SVT-AV1): frames above it are dropped
-// (never one carrying a keyframe request) and AV1 is configured and rated for that rate. The cap lives here, not on the
-// stream's encoding: WebRTC changes an encoding's max_framerate without re-initialising the encoder.
-constexpr int kAv1TopStreamMaxFramerate = 30;
+// While AV1 encodes, the stream runs at most kAv1TopStreamMaxFramerate, a share's own 60 fps: frames above it are
+// dropped (never one carrying a keyframe request) and AV1 is configured and rated for at most that rate. It was 30 for
+// the software SVT-AV1 until 2026-12-14, which held the AV1 layer of a 60 fps share at 30. The cap lives here, not on
+// the stream's encoding: WebRTC changes an encoding's max_framerate without re-initialising the encoder.
+constexpr int kAv1TopStreamMaxFramerate = 60;
 
 std::unique_ptr<webrtc::VideoEncoder> CreateAv1TopStreamEncoder(
     std::unique_ptr<webrtc::VideoEncoder> av1,

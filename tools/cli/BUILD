@@ -99,6 +99,7 @@ cc_library(
         "cli_audio_device.h",
         "fake_video_source.h",
         "fake_video_sink.h",
+        "video_capture_stamp.h",
     ],
     copts = TGCALLS_CLI_COPTS,
     deps = [

@@ -73,6 +73,24 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// GroupPlayoutMeter - what a participant plays: the energy of its playout in 100 ms buckets of the run's clock
+// (groupElapsed), for --peer-volume's check. The levels the engines report are measured before a receiver's volume,
+// so only the playout shows a volume.
+// ---------------------------------------------------------------------------
+
+class GroupPlayoutMeter : public tgcalls::FakeAudioDeviceModule::Renderer {
+public:
+    bool Render(const tgcalls::AudioFrame& frame) override;
+    // RMS of the samples played in [fromSeconds, toSeconds) of the run's clock; -1 when nothing was played there.
+    double rms(double fromSeconds, double toSeconds) const;
+
+private:
+    mutable std::mutex mutex_;
+    // 100 ms bucket -> (sum of squares, samples)
+    std::map<int64_t, std::pair<double, uint64_t>> buckets_;
+};
+
+// ---------------------------------------------------------------------------
 // SimpleRequestMediaChannelDescriptionTask
 // ---------------------------------------------------------------------------
 
@@ -147,6 +165,13 @@ struct GroupScreencastOptions {
     int qualitySwitchMs = 0;
     // --sharer-ingress-loss RATE: packets from the sharers dropped on the way into the SFU.
     double sharerIngressLoss = 0.0;
+    // --video-min-playout-delay MS: every receiver requests the sharers' channels with VideoChannelDescription::
+    // minPlayoutDelayMs MS (the app's smooth screen share: a share's channel only); validation requires the sharers'
+    // frames to reach their sinks at least 0.75 * MS after capture and the cameras' sooner (group_mode.cpp says why).
+    int minPlayoutDelayMs = 0;
+    // --video-jitter-timing webrtc|measure|steady: GroupInstanceDescriptor::videoJitterTiming, how every participant
+    // schedules incoming video (the app's steady video timing; the reference engine only).
+    tgcalls::GroupVideoJitterTiming videoJitterTiming = tgcalls::GroupVideoJitterTiming::WebRtc;
 };
 extern GroupScreencastOptions gGroupScreencast;
 
@@ -166,6 +191,20 @@ struct GroupDredOptions {
     int64_t ingressBandwidthBps = 0;
 };
 extern GroupDredOptions gGroupDred;
+
+// --peer-volume I:V[:MS]: participant I sets every other participant's audio SSRC to volume V
+// (GroupInstanceInterface::setVolume, the app's per-participant volume) MS ms after everyone connected; 0 (the default)
+// right after the participants are created, before any SSRC is known. Validation measures what I plays
+// (GroupPlayoutMeter) against its playout at volume 1 and requires it to scale by V.
+struct GroupPeerVolumeChange {
+    int participant = 0;
+    double volume = 1.0;
+    int atMs = 0;
+};
+struct GroupVolumeOptions {
+    std::vector<GroupPeerVolumeChange> changes;
+};
+extern GroupVolumeOptions gGroupVolume;
 
 struct ParticipantState {
     ~ParticipantState();
@@ -193,6 +232,9 @@ struct ParticipantState {
     // Per-source-SSRC max audio level observed via audioLevelsUpdated.
     std::mutex audioLevelsMutex;
     std::map<uint32_t, float> maxAudioLevelPerSsrc;
+
+    // What this participant's audio device plays (--peer-volume's check).
+    std::shared_ptr<GroupPlayoutMeter> playout;
 
     // Video fields
     bool sendsVideo{false};

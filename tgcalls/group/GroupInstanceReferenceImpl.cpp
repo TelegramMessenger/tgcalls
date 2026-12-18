@@ -61,6 +61,10 @@
 #include "group/GroupExternalAudio.h"
 #include "group/GroupReferenceFieldTrials.h"
 #include "group/ScreencastSendParameters.h"
+#include "group/VideoFrameTimingStats.h"
+#if defined(TGCALLS_ENABLE_STEADY_VIDEO_TIMING) && TGCALLS_ENABLE_STEADY_VIDEO_TIMING
+#include "group/SteadyVideoJitterTiming.h"
+#endif
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "rtc_base/strings/string_builder.h"
 #include "api/field_trials_view.h"
@@ -370,14 +374,25 @@ private:
 // sinks are added on the media thread, hence the mutex.
 class GRVideoSinkProxy : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
 public:
+    explicit GRVideoSinkProxy(std::string const &endpointId) :
+    _endpointId(endpointId) {
+    }
+
     void OnFrame(const webrtc::VideoFrame& frame) override {
-        std::lock_guard<std::mutex> lock(_mu);
-        for (int i = static_cast<int>(_sinks.size()) - 1; i >= 0; --i) {
-            if (auto strong = _sinks[i].lock()) {
-                strong->OnFrame(frame);
-            } else {
-                _sinks.erase(_sinks.begin() + i);
+        std::optional<VideoFrameTimingStats::Report> timingReport;
+        {
+            std::lock_guard<std::mutex> lock(_mu);
+            timingReport = _timing.onFrame(frame.rtp_timestamp(), webrtc::TimeMicros());
+            for (int i = static_cast<int>(_sinks.size()) - 1; i >= 0; --i) {
+                if (auto strong = _sinks[i].lock()) {
+                    strong->OnFrame(frame);
+                } else {
+                    _sinks.erase(_sinks.begin() + i);
+                }
             }
+        }
+        if (timingReport) {
+            RTC_LOG(LS_INFO) << "GroupRef: video timing for " << _endpointId << ": " << timingReport->description();
         }
     }
 
@@ -416,8 +431,11 @@ public:
     }
 
 private:
+    std::string _endpointId;
     std::mutex _mu;
     std::vector<std::weak_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>>> _sinks;
+    // Logged every 5 s: where a hitch in this endpoint's video comes from (VideoFrameTimingStats.h).
+    VideoFrameTimingStats _timing;
 };
 
 } // anonymous namespace
@@ -452,6 +470,7 @@ public:
         , _iosInAppScreencast(descriptor.iosInAppScreencast && descriptor.videoContentType != VideoContentType::None)
         , _allowAv1ScreencastSending(descriptor.allowAv1ScreencastSending)
         , _av1ScreencastLayers(descriptor.av1ScreencastLayers)
+        , _videoJitterTiming(descriptor.videoJitterTiming)
         , _av1TestEncoderFails(descriptor.av1TestEncoderFails)
         , _videoCodecPreferences(std::move(descriptor.videoCodecPreferences))
         , _getVideoSource(std::move(descriptor.getVideoSource))
@@ -653,6 +672,21 @@ public:
 #else
         deps.video_decoder_factory = PlatformInterface::SharedInstance()->makeVideoDecoderFactory();
 #endif
+
+        // The debug smooth screen share's timing model: one per incoming video, made by the Call. Without a factory
+        // WebRTC makes its DefaultVideoJitterTiming, which the measuring model wraps unchanged.
+        if (_videoJitterTiming != GroupVideoJitterTiming::WebRtc) {
+#if defined(TGCALLS_ENABLE_STEADY_VIDEO_TIMING) && TGCALLS_ENABLE_STEADY_VIDEO_TIMING
+            SteadyVideoJitterTiming::Config steadyConfig;
+            steadyConfig.steady = _videoJitterTiming == GroupVideoJitterTiming::Steady;
+            deps.video_jitter_timing_factory = std::make_unique<SteadyVideoJitterTimingFactory>(std::move(steadyConfig));
+            RTC_LOG(LS_INFO) << "GroupRef: video timing "
+                << (_videoJitterTiming == GroupVideoJitterTiming::Steady ? "steady" : "WebRTC's, measured")
+                << " for every incoming video (SteadyVideoTiming reports every 5 s)";
+#else
+            RTC_LOG(LS_INFO) << "GroupRef: steady video timing asked for, not in this build; WebRTC's timing";
+#endif
+        }
 
         webrtc::EnableMedia(deps);
 
@@ -1657,8 +1691,43 @@ public:
         }
     }
 
+    // The app's per-participant volume (CustomImpl's setVolume: about 0..2, 1 = as received). Kept per SSRC, since
+    // the app sets it from the participant list, often before this engine has discovered the SSRC, and applied to
+    // the SSRC's receiver when it exists, else as soon as renegotiate() creates it.
     void setVolume(uint32_t ssrc, double volume) {
-        // Could adjust receiver gain per SSRC. Not critical for audio-only test.
+        const auto it = _volumeBySsrc.find(ssrc);
+        if (it != _volumeBySsrc.end() && std::abs(it->second - volume) < 0.0001) {
+            return;
+        }
+        _volumeBySsrc[ssrc] = volume;
+        const auto remote = _remoteSsrcs.find(ssrc);
+        if (remote != _remoteSsrcs.end() && remote->second.transceiver) {
+            applyVolume(ssrc, remote->second.transceiver);
+        }
+    }
+
+    // RemoteAudioSource::SetVolume, on this thread (the PeerConnection's signaling thread, where the receiver made
+    // its source): the receiver keeps the value and gives it to its receive stream as output gain whenever it has
+    // one, the one the answer's SSRC creates included (AudioRtpReceiver's cached_volume_). The gain is applied
+    // after the raw sink, so the levels this engine reports and the captions' audio stay as received.
+    void applyVolume(uint32_t ssrc, const webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>& transceiver) {
+        const auto it = _volumeBySsrc.find(ssrc);
+        if (it == _volumeBySsrc.end()) {
+            return;
+        }
+        const auto receiver = transceiver->receiver();
+        const auto track = receiver ? receiver->track() : nullptr;
+        if (!track || track->kind() != webrtc::MediaStreamTrackInterface::kAudioKind) {
+            return;
+        }
+        auto* audioTrack = static_cast<webrtc::AudioTrackInterface*>(track.get());
+        auto* source = audioTrack->GetSource();
+        if (!source) {
+            return;
+        }
+        const double volume = std::clamp(it->second, 0.0, 10.0);
+        source->SetVolume(volume);
+        RTC_LOG(LS_INFO) << "GroupRef: volume " << volume << " for SSRC " << ssrc;
     }
 
     void stop(std::function<void()> completion) {
@@ -1855,7 +1924,7 @@ public:
     void addIncomingVideoOutput(std::string const &endpointId, std::weak_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink) {
         auto& entry = _videoSinkProxies[endpointId];
         if (!entry.proxy) {
-            entry.proxy = std::make_shared<GRVideoSinkProxy>();
+            entry.proxy = std::make_shared<GRVideoSinkProxy>(endpointId);
         }
         entry.proxy->addSink(std::move(sink));
 
@@ -1956,6 +2025,9 @@ public:
                 if (existing->second.transceiver && !existing->second.transceiver->mid().has_value()) {
                     changed = true;
                 }
+                if (existing->second.minPlayoutDelayMs != ch.minPlayoutDelayMs) {
+                    applyVideoMinPlayoutDelay(ch.endpointId, existing->second, ch.minPlayoutDelayMs);
+                }
                 continue;
             }
 
@@ -1986,10 +2058,12 @@ public:
                         _payloadTypeMapping, nullptr, nullptr));
             }
             ep.ssrcGroups = ch.ssrcGroups;
+            RTC_LOG(LS_INFO) << "GroupRef: Added recvonly video transceiver for endpoint " << ch.endpointId;
+            if (ch.minPlayoutDelayMs != 0) {
+                applyVideoMinPlayoutDelay(ch.endpointId, ep, ch.minPlayoutDelayMs);
+            }
             _remoteVideoEndpoints[ch.endpointId] = std::move(ep);
             changed = true;
-
-            RTC_LOG(LS_INFO) << "GroupRef: Added recvonly video transceiver for endpoint " << ch.endpointId;
         }
 
         // Remove gone endpoints.
@@ -2172,6 +2246,8 @@ private:
                     RTC_LOG(LS_WARNING) << "GroupRef: Added recvonly transceiver for SSRC " << ssrc
                                         << " perRecvTransformer=" << info.perReceiverTransformer.get()
                                         << " receiver=" << info.transceiver->receiver().get();
+                    // A volume the app set before this SSRC had a receiver.
+                    applyVolume(ssrc, info.transceiver);
                 }
             }
         }
@@ -2842,7 +2918,21 @@ private:
         std::string mid;
         webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> transceiver;
         std::vector<MediaSsrcGroup> ssrcGroups;
+        int32_t minPlayoutDelayMs = 0;
     };
+
+    // VideoChannelDescription::minPlayoutDelayMs, through the endpoint's receiver: VideoRtpReceiver keeps the value and
+    // applies it to the receive stream the answer's SSRCs give it (SetupMediaChannel), so it is set right after
+    // AddTransceiver, before the SDP cycle. 0 hands the delay back to WebRTC; WebRTC clamps it to 0-10 s.
+    void applyVideoMinPlayoutDelay(const std::string &endpointId, RemoteVideoEndpoint &endpoint, int32_t delayMs) {
+        endpoint.minPlayoutDelayMs = delayMs;
+        if (!endpoint.transceiver) {
+            return;
+        }
+        endpoint.transceiver->receiver()->SetJitterBufferMinimumDelay(
+            delayMs > 0 ? std::optional<double>(delayMs / 1000.0) : std::nullopt);
+        RTC_LOG(LS_INFO) << "GroupRef: minimum playout delay " << delayMs << " ms for endpoint " << endpointId;
+    }
 
     struct VideoSinkProxyEntry {
         std::shared_ptr<GRVideoSinkProxy> proxy;
@@ -2876,6 +2966,8 @@ private:
     bool _allowAv1ScreencastSending = false;
     GroupAv1ScreencastLayers _av1ScreencastLayers = GroupAv1ScreencastLayers::Every;
     bool _av1TestEncoderFails = false;
+    // See GroupInstanceDescriptor::videoJitterTiming.
+    GroupVideoJitterTiming _videoJitterTiming = GroupVideoJitterTiming::WebRtc;
     // From the join response: the SFU's video payload types (whether it lists AV1) and, for an AV1 share, the
     // Dependency Descriptor's header extension ID (groupDependencyDescriptorExtensionId; 0: none, also without AV1).
     std::vector<GroupJoinPayloadVideoPayloadType> _serverVideoPayloadTypes;
@@ -2943,6 +3035,8 @@ private:
 
     // Remote SSRCs.
     std::map<uint32_t, RemoteSsrcInfo> _remoteSsrcs;
+    // setVolume's per-SSRC volumes, kept for SSRCs that have no receiver yet.
+    std::map<uint32_t, double> _volumeBySsrc;
     std::shared_ptr<GRUserIdRegistry> _userIds;
     std::set<uint32_t> _pendingDescriptionRequests;
     std::shared_ptr<GRMyAudioLevelHolder> _myAudioLevel;

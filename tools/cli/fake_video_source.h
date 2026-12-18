@@ -8,7 +8,8 @@
 #include <thread>
 
 // Generates I420 frames at `fps` (30 by default; a screen-sharing participant uses 60, the in-app share's rate) with
-// per-participant color tint and an incrementing frame counter rendered as block digits.
+// per-participant color tint, an incrementing frame counter rendered as block digits and its capture time along the
+// bottom (video_capture_stamp.h).
 class FakeVideoTrackSource : public webrtc::AdaptedVideoTrackSource {
 public:
     static webrtc::scoped_refptr<FakeVideoTrackSource> Create(int participantId, int fps = 30);

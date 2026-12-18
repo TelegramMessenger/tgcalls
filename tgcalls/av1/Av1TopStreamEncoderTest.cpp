@@ -106,7 +106,7 @@ struct Setup {
     int failures = 0;
     NullCallback callback;
     std::unique_ptr<webrtc::VideoEncoder> encoder;
-    // Frames go in at 30 fps, the AV1 top stream's cap, so none of them is dropped for the rate.
+    // Frames go in at 30 fps, below the AV1 top stream's cap, so none of them is dropped for the rate.
     int64_t timestampUs = 1000000;
 };
 
@@ -252,18 +252,18 @@ void TestZeroRateIsNotAFailure() {
     CHECK_TRUE(setup->failures == 0);
 }
 
-// The AV1 top layer runs at most 30 fps (software SVT-AV1) whatever the stream's rate. A keyframe request is never
-// dropped.
-void TestAv1RunsAtMost30Fps() {
+// The AV1 top layer keeps a share's 60 fps: every frame of a 60 fps stream is encoded, and AV1 is configured and
+// rated for 60. Above 60 it runs at most 60 whatever the stream's rate. A keyframe request is never dropped.
+void TestAv1RunsAtMost60Fps() {
     auto setup = MakeSetup();
     webrtc::VideoCodec codec = H264Settings();
     codec.maxFramerate = 60;
     CHECK_TRUE(setup->encoder->InitEncode(&codec, webrtc::VideoEncoder::Settings(webrtc::VideoEncoder::Capabilities(false), 1, 1200)) == WEBRTC_VIDEO_CODEC_OK);
-    CHECK_TRUE(setup->av1.initMaxFramerate <= 30);
+    CHECK_TRUE(setup->av1.initMaxFramerate == 60);
     webrtc::VideoBitrateAllocation allocation;
     allocation.SetBitrate(0, 0, 1500000);
     setup->encoder->SetRates(webrtc::VideoEncoder::RateControlParameters(allocation, 60.0));
-    CHECK_TRUE(setup->av1.lastFramerate > 0.0 && setup->av1.lastFramerate <= 30.0);
+    CHECK_TRUE(setup->av1.lastFramerate == 60.0);
 
     const std::vector<webrtc::VideoFrameType> delta = {webrtc::VideoFrameType::kVideoFrameDelta};
     const std::vector<webrtc::VideoFrameType> key = {webrtc::VideoFrameType::kVideoFrameKey};
@@ -273,7 +273,22 @@ void TestAv1RunsAtMost30Fps() {
         timestampUs += 1000000 / 60;
     }
     std::printf("60 fps in: %d AV1 frames encoded\n", setup->av1.encodes);
-    CHECK_TRUE(setup->av1.encodes >= 28 && setup->av1.encodes <= 32);
+    CHECK_TRUE(setup->av1.encodes >= 59);
+
+    // Above 60: a stream configured and rated for 120 gets 60.
+    auto fast = MakeSetup();
+    codec.maxFramerate = 120;
+    CHECK_TRUE(fast->encoder->InitEncode(&codec, webrtc::VideoEncoder::Settings(webrtc::VideoEncoder::Capabilities(false), 1, 1200)) == WEBRTC_VIDEO_CODEC_OK);
+    CHECK_TRUE(fast->av1.initMaxFramerate == 60);
+    fast->encoder->SetRates(webrtc::VideoEncoder::RateControlParameters(allocation, 120.0));
+    CHECK_TRUE(fast->av1.lastFramerate > 0.0 && fast->av1.lastFramerate <= 60.0);
+    int64_t fastTimestampUs = 1000000;
+    for (int i = 0; i < 120; i++) {
+        CHECK_TRUE(fast->encoder->Encode(Frame(fastTimestampUs), &delta) == WEBRTC_VIDEO_CODEC_OK);
+        fastTimestampUs += 1000000 / 120;
+    }
+    std::printf("120 fps in: %d AV1 frames encoded\n", fast->av1.encodes);
+    CHECK_TRUE(fast->av1.encodes >= 58 && fast->av1.encodes <= 62);
 
     // A keyframe request right after an encoded frame is still encoded.
     CHECK_TRUE(setup->encoder->Encode(Frame(timestampUs), &key) == WEBRTC_VIDEO_CODEC_OK);
@@ -293,7 +308,7 @@ int main() {
     TestReleaseAfterFailureReleasesTheEncoderOnce();
     TestFailureWithoutCallbackGoesToWebRtc();
     TestZeroRateIsNotAFailure();
-    TestAv1RunsAtMost30Fps();
+    TestAv1RunsAtMost60Fps();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

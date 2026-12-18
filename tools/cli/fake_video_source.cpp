@@ -1,4 +1,5 @@
 #include "fake_video_source.h"
+#include "video_capture_stamp.h"
 
 #include "api/video/video_frame.h"
 #include "api/video/video_rotation.h"
@@ -102,10 +103,14 @@ void FakeVideoTrackSource::GenerateThread() {
         // Render frame counter digits
         RenderDigits(buffer->MutableDataY(), buffer->StrideY(), frameNumber);
 
+        // The capture time, read back by FakeVideoSink (video_capture_stamp.h).
+        const int64_t captureTimeUs = webrtc::TimeMicros();
+        video_capture_stamp::write(buffer->MutableDataY(), buffer->StrideY(), captureTimeUs / 1000);
+
         auto frame = webrtc::VideoFrame::Builder()
             .set_video_frame_buffer(buffer)
             .set_rotation(webrtc::kVideoRotation_0)
-            .set_timestamp_us(webrtc::TimeMicros())
+            .set_timestamp_us(captureTimeUs)
             .build();
 
         OnFrame(frame);
