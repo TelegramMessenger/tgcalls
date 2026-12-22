@@ -734,6 +734,10 @@ void NativeNetworkingImpl::OnRtcpPacketReceived_n(webrtc::CopyOnWriteBuffer pack
 void NativeNetworkingImpl::UpdateAggregateStates_n() {
     assert(_threads->getNetworkThread()->IsCurrent());
 
+    if (!_transportChannel) {
+        return;
+    }
+
     auto state = _transportChannel->GetIceTransportState();
     bool isConnected = false;
     switch (state) {
@@ -749,10 +753,8 @@ void NativeNetworkingImpl::UpdateAggregateStates_n() {
         if (!_mtProtoRtpTransport->IsWritable(false)) {
             isConnected = false;
         }
-    } else {
-        if (!_dtlsSrtpTransport->IsWritable(false)) {
-            isConnected = false;
-        }
+    } else if (!_dtlsSrtpTransport || !_dtlsSrtpTransport->IsWritable(false)) {
+        isConnected = false;
     }
 
     if (_isConnected != isConnected) {
