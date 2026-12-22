@@ -20,6 +20,16 @@
 #include "AndroidContext.h"
 #include "media/engine/simulcast_encoder_adapter.h"
 
+#if TGCALLS_ENABLE_AV1
+#include "absl/strings/match.h"
+#include "api/video/i420_buffer.h"
+#include "api/video_codecs/video_decoder_software_fallback_wrapper.h"
+#include "modules/video_coding/codecs/av1/dav1d_decoder.h"
+#include "rtc_base/logging.h"
+
+#include "av1/Av1VideoCodecFactories.h"
+#endif
+
 
 namespace tgcalls {
 
@@ -83,7 +93,8 @@ std::unique_ptr<webrtc::VideoEncoderFactory> AndroidInterface::makeVideoEncoderF
     return std::make_unique<SimulcastVideoEncoderFactory>(webrtc::JavaToNativeVideoEncoderFactory(env, factory_object.obj()));
 }
 
-std::unique_ptr<webrtc::VideoDecoderFactory> AndroidInterface::makeVideoDecoderFactory() {
+// A Java decoder factory whose constructor takes the EGL context shared with the renderers.
+static std::unique_ptr<webrtc::VideoDecoderFactory> makeJavaVideoDecoderFactory(const char *className) {
     JNIEnv *env = webrtc::AttachCurrentThreadIfNeeded();
 
     webrtc::ScopedJavaLocalRef<jclass> video_capturer_class =
@@ -94,7 +105,7 @@ std::unique_ptr<webrtc::VideoDecoderFactory> AndroidInterface::makeVideoDecoderF
                                                      video_capturer_shared_egl_method);
 
     webrtc::ScopedJavaLocalRef<jclass> factory_class =
-            webrtc::GetClass(env, "org/webrtc/DefaultVideoDecoderFactory");
+            webrtc::GetClass(env, className);
     jmethodID factory_constructor = env->GetMethodID(
             factory_class.obj(), "<init>", "(Lorg/webrtc/EglBase$Context;)V");
     webrtc::ScopedJavaLocalRef<jobject> factory_object = webrtc::ScopedJavaLocalRef<jobject>::Adopt(
@@ -102,6 +113,147 @@ std::unique_ptr<webrtc::VideoDecoderFactory> AndroidInterface::makeVideoDecoderF
                                 eglContext /* shared_context */));
     return webrtc::JavaToNativeVideoDecoderFactory(env, factory_object.obj());
 }
+
+std::unique_ptr<webrtc::VideoDecoderFactory> AndroidInterface::makeVideoDecoderFactory() {
+    return makeJavaVideoDecoderFactory("org/webrtc/DefaultVideoDecoderFactory");
+}
+
+#if TGCALLS_ENABLE_AV1
+namespace {
+
+uint8_t FullToLimitedLuma(uint8_t value) {
+    return uint8_t(16 + ((uint32_t(value) * 219 * 257 + 32768) >> 16));
+}
+
+uint8_t FullToLimitedChroma(uint8_t value) {
+    return uint8_t(128 + (((int32_t(value) - 128) * 224 * 257 + 32768) >> 16));
+}
+
+template <typename Convert>
+void ConvertPlane(const uint8_t *source, int sourceStride, uint8_t *destination, int destinationStride, int width, int height, Convert convert) {
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            destination[x] = convert(source[x]);
+        }
+        source += sourceStride;
+        destination += destinationStride;
+    }
+}
+
+// dav1d with limited-range output. The iOS and macOS encoders send full-range AV1, the range is only in the frame's
+// color space, and the app's renderers draw every I420 frame as limited range. MediaCodec's texture frames need none of
+// this: the platform converts them to RGB by the stream's own range.
+class LimitedRangeDav1dDecoder : public webrtc::VideoDecoder, private webrtc::DecodedImageCallback {
+public:
+    LimitedRangeDav1dDecoder() : _decoder(webrtc::CreateDav1dDecoder()) {}
+
+    bool Configure(const Settings &settings) override {
+        return _decoder->Configure(settings);
+    }
+
+    int32_t Decode(const webrtc::EncodedImage &image, int64_t renderTimeMs) override {
+        return _decoder->Decode(image, renderTimeMs);
+    }
+
+    int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback *callback) override {
+        _callback = callback;
+        return _decoder->RegisterDecodeCompleteCallback(callback ? this : nullptr);
+    }
+
+    int32_t Release() override {
+        return _decoder->Release();
+    }
+
+    DecoderInfo GetDecoderInfo() const override {
+        return _decoder->GetDecoderInfo();
+    }
+
+private:
+    int32_t Decoded(webrtc::VideoFrame &frame) override {
+        toLimitedRange(frame);
+        return _callback->Decoded(frame);
+    }
+
+    void Decoded(webrtc::VideoFrame &frame, std::optional<int32_t> decodeTimeMs, std::optional<uint8_t> qp) override {
+        toLimitedRange(frame);
+        _callback->Decoded(frame, decodeTimeMs, qp);
+    }
+
+    static void toLimitedRange(webrtc::VideoFrame &frame) {
+        const auto colorSpace = frame.color_space();
+        if (!colorSpace || colorSpace->range() != webrtc::ColorSpace::RangeID::kFull ||
+            frame.video_frame_buffer()->type() != webrtc::VideoFrameBuffer::Type::kI420) {
+            return;
+        }
+        const auto source = frame.video_frame_buffer()->GetI420();
+        const auto result = webrtc::I420Buffer::Create(source->width(), source->height());
+        ConvertPlane(source->DataY(), source->StrideY(), result->MutableDataY(), result->StrideY(), source->width(), source->height(), FullToLimitedLuma);
+        ConvertPlane(source->DataU(), source->StrideU(), result->MutableDataU(), result->StrideU(), source->ChromaWidth(), source->ChromaHeight(), FullToLimitedChroma);
+        ConvertPlane(source->DataV(), source->StrideV(), result->MutableDataV(), result->StrideV(), source->ChromaWidth(), source->ChromaHeight(), FullToLimitedChroma);
+        frame.set_video_frame_buffer(result);
+        frame.set_color_space(webrtc::ColorSpace(colorSpace->primaries(), colorSpace->transfer(), colorSpace->matrix(), webrtc::ColorSpace::RangeID::kLimited));
+    }
+
+    std::unique_ptr<webrtc::VideoDecoder> _decoder;
+    webrtc::DecodedImageCallback *_callback = nullptr;
+};
+
+// AV1 from MediaCodec where the device decodes it in hardware, with dav1d as the fallback, else from dav1d alone. The
+// platform's software decoders (c2.android.av1*) are never used: dav1d is on every device and API level.
+class HardwareAv1DecoderFactory : public webrtc::VideoDecoderFactory {
+public:
+    HardwareAv1DecoderFactory(std::unique_ptr<webrtc::VideoDecoderFactory> inner, std::unique_ptr<webrtc::VideoDecoderFactory> hardware)
+        : _inner(std::move(inner)), _hardware(std::move(hardware)) {
+        for (const auto &format : _hardware->GetSupportedFormats()) {
+            if (absl::EqualsIgnoreCase(format.name, webrtc::kAv1CodecName)) {
+                _hardwareAv1Format = format;
+                break;
+            }
+        }
+    }
+
+    std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
+        return _inner->GetSupportedFormats();
+    }
+
+    CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat &format, bool referenceScaling) const override {
+        return _inner->QueryCodecSupport(format, referenceScaling);
+    }
+
+    std::unique_ptr<webrtc::VideoDecoder> Create(const webrtc::Environment &env, const webrtc::SdpVideoFormat &format) override {
+        if (!absl::EqualsIgnoreCase(format.name, webrtc::kAv1CodecName)) {
+            return _inner->Create(env, format);
+        }
+        auto dav1d = std::make_unique<LimitedRangeDav1dDecoder>();
+        if (_hardwareAv1Format) {
+            if (auto decoder = _hardware->Create(env, *_hardwareAv1Format)) {
+                RTC_LOG(LS_INFO) << "AndroidInterface: AV1 decoder: hardware, dav1d as the fallback";
+                return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, std::move(dav1d), std::move(decoder));
+            }
+        }
+        return dav1d;
+    }
+
+private:
+    std::unique_ptr<webrtc::VideoDecoderFactory> _inner;
+    std::unique_ptr<webrtc::VideoDecoderFactory> _hardware;
+    std::optional<webrtc::SdpVideoFormat> _hardwareAv1Format;
+};
+
+} // namespace
+
+std::unique_ptr<webrtc::VideoEncoderFactory> AndroidInterface::makeVideoEncoderFactoryWithAv1(bool preferHardwareEncoding, bool allowAv1Encoding) {
+    return WrapEncoderFactoryWithAv1(makeVideoEncoderFactory(preferHardwareEncoding, false), allowAv1Encoding);
+}
+
+std::unique_ptr<webrtc::VideoDecoderFactory> AndroidInterface::makeVideoDecoderFactoryWithAv1() {
+    auto factory = std::make_unique<HardwareAv1DecoderFactory>(
+        WrapDecoderFactoryWithDav1d(makeVideoDecoderFactory()),
+        makeJavaVideoDecoderFactory("org/webrtc/HardwareVideoDecoderFactory"));
+    // The SDP defaults go on top, as on Darwin and the desktop (Av1VideoCodecFactories.h).
+    return WrapDecoderFactoryWithSdpDefaults(std::move(factory));
+}
+#endif
 
 void AndroidInterface::adaptVideoSource(webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> videoSource, int width, int height, int fps) {
 
