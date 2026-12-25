@@ -299,7 +299,13 @@ DesktopSourceRenderer::DesktopSourceRenderer(
             std::move(_capturer),
             options);
     }
-    _capturer->SelectSource(source.uniqueId());
+    if (!_capturer->SelectSource(source.uniqueId())) {
+#ifdef WEBRTC_WIN
+        _capturer = nullptr;
+        _fatalError = true;
+        return;
+#endif // WEBRTC_WIN
+    }
     _capturer->Start(&_callback);
 }
 
