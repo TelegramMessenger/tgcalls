@@ -92,6 +92,9 @@ public:
 		std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink);
     void setOnFatalError(std::function<void ()>);
     void setOnPause(std::function<void (bool)>);
+#ifdef WEBRTC_WIN
+    void stopOnDisplayRemoved();
+#endif // WEBRTC_WIN
 private:
     webrtc::scoped_refptr<webrtc::I420Buffer> i420_buffer_;
 	std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> _sink;
@@ -100,6 +103,9 @@ private:
     DesktopSize size_;
     std::function<void ()> _onFatalError;
     std::function<void (bool)> _onPause;
+#ifdef WEBRTC_WIN
+    int _displaysCount = 0;
+#endif // WEBRTC_WIN
 };
 
 class DesktopSourceRenderer {
@@ -137,6 +143,18 @@ SourceFrameCallbackImpl::SourceFrameCallbackImpl(DesktopSize size, int fps)
 void SourceFrameCallbackImpl::OnCaptureResult(
 	    webrtc::DesktopCapturer::Result result,
 	    std::unique_ptr<webrtc::DesktopFrame> frame) {
+
+#ifdef WEBRTC_WIN
+    if (_displaysCount > 0) {
+        // Windows moves the windows of a removed display to the other ones.
+        const auto now = GetSystemMetrics(SM_CMONITORS);
+        if (now < _displaysCount) {
+            result = webrtc::DesktopCapturer::Result::ERROR_PERMANENT;
+        } else {
+            _displaysCount = now;
+        }
+    }
+#endif // WEBRTC_WIN
 
     const auto failed = (result != webrtc::DesktopCapturer::Result::SUCCESS)
         || !frame
@@ -243,6 +261,12 @@ void SourceFrameCallbackImpl::setOnPause(std::function<void (bool)> pause) {
     _onPause = pause;
 }
 
+#ifdef WEBRTC_WIN
+void SourceFrameCallbackImpl::stopOnDisplayRemoved() {
+    _displaysCount = GetSystemMetrics(SM_CMONITORS);
+}
+#endif // WEBRTC_WIN
+
 void SourceFrameCallbackImpl::setSecondaryOutput(
         std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> sink) {
     _secondarySink = std::move(sink);
@@ -306,6 +330,11 @@ DesktopSourceRenderer::DesktopSourceRenderer(
         return;
 #endif // WEBRTC_WIN
     }
+#ifdef WEBRTC_WIN
+    if (!source.isWindow()) {
+        _callback.stopOnDisplayRemoved();
+    }
+#endif // WEBRTC_WIN
     _capturer->Start(&_callback);
 }
 
