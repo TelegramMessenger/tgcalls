@@ -324,11 +324,9 @@ DesktopSourceRenderer::DesktopSourceRenderer(
             options);
     }
     if (!_capturer->SelectSource(source.uniqueId())) {
-#ifdef WEBRTC_WIN
         _capturer = nullptr;
         _fatalError = true;
         return;
-#endif // WEBRTC_WIN
     }
 #ifdef WEBRTC_WIN
     if (!source.isWindow()) {
@@ -380,7 +378,7 @@ void DesktopSourceRenderer::loop() {
 
 void DesktopSourceRenderer::setOnFatalError(std::function<void ()> error) {
     if (_fatalError) {
-        error();
+        if (error) error();
     } else {
         _onFatalError = std::move(error);
     }
