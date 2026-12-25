@@ -275,6 +275,7 @@ DesktopSourceRenderer::DesktopSourceRenderer(
 
 #ifdef WEBRTC_WIN
     options.set_allow_directx_capturer(true);
+    options.set_stop_on_display_change(true);
 #elif defined WEBRTC_MAC
     options.set_allow_iosurface(true);
 #elif defined WEBRTC_USE_PIPEWIRE
