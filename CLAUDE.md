@@ -507,6 +507,11 @@ wire as `reflector-<serverId>-<tag>.reflector`, which the peer prefix-matches. *
 between an updated and a not-yet-updated client gets zero signalled relay connections.** Do not
 serve 12.0.0 until the build is fully rolled out.
 
+**A call with a SOCKS5 proxy** (`Descriptor::proxy`; 7.0.0 to 14.0.0, not the wasm core and not group calls) gets its
+sockets from `v2/ProxySocketFactory.h` only: every TURN server and reflector over TCP through the proxy, no UDP, STUN,
+host candidate or DNS lookup, and no direct connection when the proxy fails. Host test:
+`Tests/ProxySocketFactoryTest.cpp`.
+
 ### Do not implement
 
 Each was proposed by the audit and is wrong: the `WebRTC-UseTurnServerAsStunServer/Disabled/`

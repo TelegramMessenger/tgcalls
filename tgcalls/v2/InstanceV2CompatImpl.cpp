@@ -59,6 +59,7 @@
 #include "v2/SignalingConnection.h"
 #include "v2/ExternalSignalingConnection.h"
 #include "v2/SignalingSctpConnection.h"
+#include "v2/ProxySocketFactory.h"
 #include "v2/ReflectorRelayPortFactory.h"
 #include "v2/MtProtoDtlsTransport.h"
 #include "v2/CustomParameters.h"
@@ -637,9 +638,17 @@ public:
         peerConnectionDependencies.observer = _peerConnectionObserver.get();
 
         _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
-        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
-        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(), _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
-        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, _threads->getNetworkThread()->socketserver(), getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
+        webrtc::SocketFactory *sockets = _threads->getNetworkThread()->socketserver();
+        if (_proxy) {
+            _proxySocketFactory = std::make_unique<ProxySocketFactory>(sockets, *_proxy);
+            sockets = _proxySocketFactory.get();
+            _socketFactory = std::make_unique<ProxyPacketSocketFactory>(sockets);
+            peerConnectionDependencies.async_dns_resolver_factory = std::make_unique<ProxyDnsResolverFactory>();
+        } else {
+            _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(sockets);
+        }
+        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(), sockets, _networkMonitorFactory.get());
+        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, sockets, getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
 
         auto portAllocator = std::make_unique<webrtc::BasicPortAllocator>(webrtc::CreateEnvironment(), _networkManager.get(), _socketFactory.get(), nullptr, _relayPortFactory.get());
 
@@ -670,10 +679,14 @@ public:
             }
         }
 
+        if (_proxy) {
+            portAllocator->set_flags(portAllocator->flags() | kProxyPortAllocatorFlags);
+        }
+
         peerConnectionDependencies.allocator = std::move(portAllocator);
 
         webrtc::PeerConnectionInterface::RTCConfiguration peerConnectionConfiguration;
-        if (_enableP2P) {
+        if (_enableP2P && !_proxy) {
             peerConnectionConfiguration.type = webrtc::PeerConnectionInterface::IceTransportsType::kAll;
         } else {
             peerConnectionConfiguration.type = webrtc::PeerConnectionInterface::IceTransportsType::kRelay;
@@ -689,7 +702,7 @@ public:
         peerConnectionConfiguration.prioritize_most_likely_ice_candidate_pairs = true;
 
         for (auto &server : _rtcServers) {
-            if (server.isTcp) {
+            if (_proxy ? !server.isTurn : server.isTcp) {
                 continue;
             }
 
@@ -710,7 +723,7 @@ public:
                 webrtc::PeerConnectionInterface::IceServer mappedServer;
 
                 mappedServer.urls.push_back(
-                    "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port));
+                    "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port) + (_proxy ? "?transport=tcp" : ""));
                 mappedServer.username = server.login;
                 mappedServer.password = server.password;
 
@@ -2160,6 +2173,7 @@ private:
     std::unique_ptr<webrtc::TaskQueueFactory> _taskQueueFactory;
 
     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
+    std::unique_ptr<webrtc::SocketFactory> _proxySocketFactory;
     std::unique_ptr<webrtc::BasicPacketSocketFactory> _socketFactory;
     std::unique_ptr<webrtc::BasicNetworkManager> _networkManager;
     std::unique_ptr<webrtc::RelayPortFactoryInterface> _relayPortFactory;

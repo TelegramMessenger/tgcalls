@@ -113,6 +113,7 @@ private:
     std::function<void(std::string const &)> _dataChannelMessageReceived;
 
     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
+    std::unique_ptr<webrtc::SocketFactory> _proxySocketFactory;
     webrtc::SocketFactory *_underlyingSocketFactory = nullptr;
     std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
     std::unique_ptr<webrtc::NetworkManager> _networkManager;

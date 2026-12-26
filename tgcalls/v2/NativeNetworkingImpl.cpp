@@ -22,6 +22,7 @@
 #include "api/async_dns_resolver.h"
 
 #include "TurnCustomizerImpl.h"
+#include "ProxySocketFactory.h"
 #include "ReflectorRelayPortFactory.h"
 #include "SctpDataChannelProviderInterfaceImpl.h"
 #include "StaticThreads.h"
@@ -235,17 +236,25 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
     _localCertificate = webrtc::RTCCertificateGenerator::GenerateCertificate(webrtc::KeyParams(webrtc::KT_ECDSA), std::nullopt);
     
     _underlyingSocketFactory = _threads->getNetworkThread()->socketserver();
+    std::unique_ptr<webrtc::BasicPacketSocketFactory> packetSocketFactory;
+    if (_proxy) {
+        _proxySocketFactory = std::make_unique<ProxySocketFactory>(_underlyingSocketFactory, *_proxy);
+        _underlyingSocketFactory = _proxySocketFactory.get();
+        packetSocketFactory = std::make_unique<ProxyPacketSocketFactory>(_underlyingSocketFactory);
+        _asyncResolverFactory = std::make_unique<ProxyDnsResolverFactory>();
+    } else {
+        packetSocketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_underlyingSocketFactory);
+        _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
+    }
     
     _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
     if (getCustomParameterBool(_customParameters, "network_standalone_reflectors")) {
-        _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver()), true);
-        _networkManager = std::make_unique<WrappedNetworkManager>(_env, _networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
+        _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(std::move(packetSocketFactory), true);
+        _networkManager = std::make_unique<WrappedNetworkManager>(_env, _networkMonitorFactory.get(), _underlyingSocketFactory);
     } else {
-        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
-        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
+        _socketFactory = std::move(packetSocketFactory);
+        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _underlyingSocketFactory, _networkMonitorFactory.get());
     }
-    
-    _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
     
     if (getCustomParameterBool(_customParameters, "network_use_mtproto")) {
         
@@ -280,6 +289,7 @@ NativeNetworkingImpl::~NativeNetworkingImpl() {
     _networkManager.reset();
     _underlyingSocketFactory = nullptr;
     _socketFactory.reset();
+    _proxySocketFactory.reset();
     _networkMonitorFactory.reset();
 }
 
@@ -328,6 +338,10 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
         candidateFilter &= ~(webrtc::CF_REFLEXIVE);
         _portAllocator->SetCandidateFilter(candidateFilter);
     }
+    if (_proxy) {
+        flags |= kProxyPortAllocatorFlags;
+        _portAllocator->SetCandidateFilter(webrtc::CF_RELAY);
+    }
     
     _portAllocator->set_step_delay(webrtc::kMinimumStepDelay);
 
@@ -343,9 +357,9 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
                 webrtc::SocketAddress(server.host, server.port),
                 server.login,
                 server.password,
-                server.isTcp ? webrtc::PROTO_TCP : webrtc::PROTO_UDP
+                server.isTcp || _proxy ? webrtc::PROTO_TCP : webrtc::PROTO_UDP
             ));
-        } else {
+        } else if (!_proxy) {
             webrtc::SocketAddress stunAddress = webrtc::SocketAddress(server.host, server.port);
             stunServers.insert(stunAddress);
         }

@@ -55,7 +55,6 @@ int RawTcpSocket::Send(const void* pv,
     return static_cast<int>(cb);
     
   if (!did_send_mtproto_prologue_) {
-    did_send_mtproto_prologue_ = true;
     uint32_t prologue = 0xeeeeeeee;
     AppendToOutBuffer(&prologue, 4);
   }
@@ -70,6 +69,7 @@ int RawTcpSocket::Send(const void* pv,
     ClearOutBuffer();
     return res;
   }
+  did_send_mtproto_prologue_ = true;
 
   webrtc::SentPacketInfo sent_packet(options.packet_id, webrtc::TimeMillis(),
                                      options.info_signaled_after_sent);
@@ -90,6 +90,13 @@ size_t RawTcpSocket::ProcessInput(std::span<const uint8_t> data) {
       return processed_bytes;
 
     uint32_t pkt_len = webrtc::GetLE32(data.subspan(processed_bytes, 4));
+    if (pkt_len > kMaxPacketSize) {
+      // No relay sends this, and waiting for it would block the connection.
+      RTC_LOG(LS_ERROR) << "RawTcpSocket: a packet of " << pkt_len
+                        << " bytes, closing the connection";
+      Close();
+      return data.size();
+    }
     if (bytes_left < 4 + pkt_len)
       return processed_bytes;
 
