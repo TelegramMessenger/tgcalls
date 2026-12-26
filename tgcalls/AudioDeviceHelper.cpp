@@ -22,8 +22,9 @@ bool SkipDefaultDevice(const char *name) {
 } // namespace
 
 void SetAudioInputDeviceById(webrtc::AudioDeviceModule *adm, const std::string &id) {
-	const auto recording = adm->Recording() || adm->RecordingIsInitialized();
-	if (recording) {
+	const auto recording = adm->Recording();
+	const auto initialized = recording || adm->RecordingIsInitialized();
+	if (initialized) {
 		adm->StopRecording();
 	}
 	auto specific = false;
@@ -35,7 +36,7 @@ void SetAudioInputDeviceById(webrtc::AudioDeviceModule *adm, const std::string &
 				RTC_LOG(LS_INFO) << "setAudioInputDevice(" << id << "): SetRecordingDevice(kDefaultCommunicationDevice) success.";
 			}
 		}
-		if (recording && adm->InitRecording() == 0) {
+		if (initialized && adm->InitRecording() == 0 && recording) {
 			adm->StartRecording();
 		}
 	};
