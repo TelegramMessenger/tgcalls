@@ -11,7 +11,7 @@
 #import <CoreMediaIO/CMIOHardware.h>
 #import "TGCMIODevice.h"
 #import "helpers/AVCaptureSession+DevicePosition.h"
-#import "helpers/RTCDispatcher+Private.h"
+#import "helpers/RTCDispatcher.h"
 #import "base/RTCVideoFrame.h"
 
 #include "common_video/libyuv/include/webrtc_libyuv.h"
@@ -176,14 +176,12 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
     AVCaptureInput *_currentInput;
 
     // Live on RTCDispatcherTypeCaptureSession.
-    BOOL _hasRetriedOnFatalError;
-    BOOL _hadFatalError;
-    BOOL _isRunning;
+    BOOL _startRequested;
 
-    BOOL _shouldBeMirrored;
+    std::atomic<bool> _shouldBeMirrored;
 
     // Live on RTCDispatcherTypeCaptureSession and main thread.
-    std::atomic<bool> _willBeRunning;
+    std::atomic<bool> _stopped;
 
     AVCaptureVideoDataOutput *_videoDataOutput;
     AVCaptureSession *_captureSession;
@@ -197,19 +195,22 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 
     // Live on mainThread.
     void (^_isActiveUpdated)(bool);
+    BOOL _hasRetriedOnFatalError;
+    BOOL _hadFatalError;
+    bool _started;
     bool _isActiveValue;
     bool _inForegroundValue;
+    std::function<void ()> _onFatalError;
 
-    // Live on frameQueue and main thread.
+    // Live on frameQueue, RTCDispatcherTypeCaptureSession and main thread.
     std::atomic<bool> _isPaused;
     std::atomic<int> _skippedFrame;
+    std::atomic<int> _warmupFrameCount;
 
     // Live on frameQueue;
     float _aspectRatio;
     std::vector<uint8_t> _croppingBuffer;
     std::shared_ptr<webrtc::VideoSinkInterface<webrtc::VideoFrame>> _uncroppedSink;
-    std::function<void ()> _onFatalError;
-    int _warmupFrameCount;
 }
 
 @end
@@ -239,7 +240,7 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 - (void)dealloc {
 
 
-    NSAssert(!_willBeRunning, @"Session was still running in RTCCameraVideoCapturer dealloc. Forgot to call stopCapture?");
+    NSAssert(!_started || _stopped, @"Session was still running in RTCCameraVideoCapturer dealloc. Forgot to call stopCapture?");
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -278,7 +279,11 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 - (void)setupCaptureWithDevice:(AVCaptureDevice *)device
                         format:(AVCaptureDeviceFormat *)format
                            fps:(NSInteger)fps {
-  [self setupCaptureWithDevice:device format:format fps:fps completionHandler:nil];
+    [RTCDispatcher dispatchAsyncOnType:RTCDispatcherTypeCaptureSession block:^{
+        if (!self->_stopped && device && format) {
+            [self setupCaptureWithDevice:device format:format fps:fps completionHandler:nil];
+        }
+    }];
 }
 
 -(void)setOnFatalError:(std::function<void ()>)error {
@@ -294,31 +299,32 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 }
 
 - (void)stop {
+    if (_stopped.exchange(true)) {
+        return;
+    }
+    _isPaused = true;
     _isActiveUpdated = nil;
-    [self stopCaptureWithCompletionHandler:nil];
+    _onFatalError = nullptr;
+    [RTCDispatcher dispatchAsyncOnType:RTCDispatcherTypeCaptureSession block:^{
+        [self->_videoDataOutput setSampleBufferDelegate:nil queue:nullptr];
+        [self stopRunningIfNeeded];
+        for (AVCaptureInput *input in self->_captureSession.inputs) {
+            [self->_captureSession removeInput:input];
+        }
+        self->_currentInput = nil;
+        self->_currentDevice = nil;
+    }];
 }
 
 
 - (void)setIsEnabled:(bool)isEnabled {
-    BOOL updated = _isPaused != !isEnabled;
+    if (_stopped) {
+        return;
+    }
     _isPaused = !isEnabled;
     _skippedFrame = 0;
-    if (updated) {
-        if (_isPaused) {
-//            [RTCDispatcher
-//             dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//             block:^{
-                 [self->_captureSession stopRunning];
-                 self->_isRunning = NO;
-//             }];
-        } else {
-//            [RTCDispatcher
-//             dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//             block:^{
-                 [self->_captureSession startRunning];
-                 self->_isRunning = YES;
-//             }];
-        }
+    if (_started) {
+        [self updateRunning];
     }
 
     [self updateIsActiveValue];
@@ -374,67 +380,63 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
     } else {
         _shouldBeMirrored = [device hasMediaType:AVMediaTypeVideo];
     }
-//  [RTCDispatcher
-//      dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//   block:^{
-      RTCLogInfo("startCaptureWithDevice %@ @ %ld fps", format, (long)fps);
+    RTCLogInfo("startCaptureWithDevice %@ @ %ld fps", format, (long)fps);
     NSError *error = nil;
-
-      self->_currentDevice = device;
-
-
-      self->_currentInput = [[AVCaptureDeviceInput alloc] initWithDevice:device error:&error];
-      if (![self->_currentDevice lockForConfiguration:&error]) {
-          RTCLogError(@"Failed to lock device %@. Error: %@",
-                      self->_currentDevice,
-                      error.userInfo);
-          if (completionHandler) {
-              completionHandler(error);
-          }
-          self->_willBeRunning = false;
-          return;
-      }
-      [self updateDeviceCaptureFormat:format fps:fps];
-      [self updateVideoDataOutputPixelFormat:format];
-      [self->_currentDevice unlockForConfiguration];
-      [self reconfigureCaptureSessionInput];
-      if (completionHandler) {
-          completionHandler(nil);
-      }
-//  }];
+    _currentDevice = device;
+    _currentInput = [[AVCaptureDeviceInput alloc] initWithDevice:device error:&error];
+    if (_stopped) {
+        return;
+    }
+    if (!_currentInput || ![device lockForConfiguration:&error]) {
+        _currentInput = nil;
+        _currentDevice = nil;
+        RTCLogError(@"Failed to configure device %@. Error: %@", device, error.userInfo);
+        if (completionHandler) {
+            completionHandler(error);
+        }
+        return;
+    }
+    if (_stopped) {
+        [device unlockForConfiguration];
+        return;
+    }
+    [self updateDeviceCaptureFormat:format fps:fps];
+    [self updateVideoDataOutputPixelFormat:format];
+    [device unlockForConfiguration];
+    [self reconfigureCaptureSessionInput];
+    if (completionHandler) {
+        completionHandler(nil);
+    }
 }
 
--(void)start {
-    _willBeRunning = true;
-//    [RTCDispatcher
-//     dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//     block:^{
-         [self->_captureSession startRunning];
-         self->_isRunning = YES;
-//     }];
+- (void)updateRunning {
+    [RTCDispatcher dispatchAsyncOnType:RTCDispatcherTypeCaptureSession block:^{
+        if (self->_stopped) {
+            return;
+        }
+        if (self->_isPaused) {
+            [self stopRunningIfNeeded];
+        } else if (self->_captureSession.inputs.count && !self->_captureSession.isRunning
+                   && !self->_stopped && !self->_isPaused) {
+            self->_startRequested = YES;
+            [self->_captureSession startRunning];
+        }
+    }];
 }
 
-
-
-- (void)stopCaptureWithCompletionHandler:(nullable void (^)(void))completionHandler {
-  _willBeRunning = false;
-//  [RTCDispatcher
-//   dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//   block:^{
-      RTCLogInfo("Stop");
-      self->_currentDevice = nil;
-      for (AVCaptureDeviceInput *oldInput in [self->_captureSession.inputs copy]) {
-          [self->_captureSession removeInput:oldInput];
-      }
-      [self->_captureSession stopRunning];
-
-      self->_isRunning = NO;
-      if (completionHandler) {
-          completionHandler();
-      }
-//  }];
+- (void)stopRunningIfNeeded {
+    if (_startRequested) {
+        [_captureSession stopRunning];
+        _startRequested = NO;
+    }
 }
 
+- (void)start {
+    if (!_stopped) {
+        _started = true;
+        [self updateRunning];
+    }
+}
 
 #pragma mark AVCaptureVideoDataOutputSampleBufferDelegate
 
@@ -443,6 +445,9 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
            fromConnection:(AVCaptureConnection *)connection {
     NSParameterAssert(captureOutput == _videoDataOutput);
 
+    if (_isPaused) {
+        return;
+    }
     int minWarmupFrameCount = 12;
     _warmupFrameCount++;
     if (_warmupFrameCount < minWarmupFrameCount) {
@@ -576,27 +581,20 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 }
 
 - (void)handleNonFatalError {
-//    [RTCDispatcher dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//                                 block:^{
-        RTCLog(@"Restarting capture session after error.");
-        if (self->_isRunning) {
+    [RTCDispatcher dispatchAsyncOnType:RTCDispatcherTypeCaptureSession block:^{
+        if (self->_startRequested && !self->_stopped && !self->_isPaused
+            && !self->_captureSession.isRunning) {
+            RTCLog(@"Restarting capture session.");
             self->_warmupFrameCount = 0;
             [self->_captureSession startRunning];
         }
-//    }];
+    }];
 }
 
 #pragma mark - UIApplication notifications
 
 - (void)handleApplicationDidBecomeActive:(NSNotification *)notification {
-//    [RTCDispatcher dispatchAsyncOnType:RTCDispatcherTypeCaptureSession
-//                                 block:^{
-        if (self->_isRunning && !self->_captureSession.isRunning) {
-            RTCLog(@"Restarting capture session on active.");
-            self->_warmupFrameCount = 0;
-            [self->_captureSession startRunning];
-        }
-//    }];
+    [self handleNonFatalError];
 }
 
 #pragma mark - Private
@@ -673,8 +671,8 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 #pragma mark - Private, called inside capture queue
 
 - (void)updateDeviceCaptureFormat:(AVCaptureDeviceFormat *)format fps:(NSInteger)fps {
-//    NSAssert([RTCDispatcher isOnQueueForType:RTCDispatcherTypeCaptureSession],
-//             @"updateDeviceCaptureFormat must be called on the capture queue.");
+    NSAssert([RTCDispatcher isOnQueueForType:RTCDispatcherTypeCaptureSession],
+             @"updateDeviceCaptureFormat must be called on the capture queue.");
     @try {
         _currentDevice.activeFormat = format;
         if (format.videoSupportedFrameRateRanges.count > 0) {
@@ -700,8 +698,8 @@ static tgcalls::DarwinVideoTrackSource *getObjCVideoSource(const webrtc::scoped_
 }
 
 - (void)reconfigureCaptureSessionInput {
-//    NSAssert([RTCDispatcher isOnQueueForType:RTCDispatcherTypeCaptureSession],
-//             @"reconfigureCaptureSessionInput must be called on the capture queue.");
+    NSAssert([RTCDispatcher isOnQueueForType:RTCDispatcherTypeCaptureSession],
+             @"reconfigureCaptureSessionInput must be called on the capture queue.");
     NSError *error = nil;
     AVCaptureInput *input = _currentInput;
     if (!input) {
