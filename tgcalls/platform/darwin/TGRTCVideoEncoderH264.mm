@@ -322,6 +322,29 @@ NSUInteger GetMaxSampleRate(const webrtc::H264ProfileLevelId &profile_level_id) 
       return 0;
   }
 }
+
+// The lowest level from |level| up whose frames can be |width| x |height|. A compression session accepts any size at
+// any level, but on Apple Silicon it then fails every frame larger than the level allows (kVTParameterErr), so a camera
+// above 1280x720 sent nothing at the level 3.1 of a group call.
+webrtc::H264Level LevelForFrameSize(webrtc::H264Level level, int32_t width, int32_t height) {
+  const int32_t macroblocks = ((width + 15) / 16) * ((height + 15) / 16);
+  const std::pair<webrtc::H264Level, int32_t> limits[] = {
+      {webrtc::H264Level::kLevel3, 1620},
+      {webrtc::H264Level::kLevel3_1, 3600},
+      {webrtc::H264Level::kLevel3_2, 5120},
+      {webrtc::H264Level::kLevel4, 8192},
+      {webrtc::H264Level::kLevel4_1, 8192},
+      {webrtc::H264Level::kLevel4_2, 8704},
+      {webrtc::H264Level::kLevel5, 22080},
+      {webrtc::H264Level::kLevel5_1, 36864},
+  };
+  for (const auto &[candidate, limit] : limits) {
+    if (level >= webrtc::H264Level::kLevel3 && candidate >= level && macroblocks <= limit) {
+      return candidate;
+    }
+  }
+  return level;
+}
 }  // namespace
 
 @implementation TGRTCVideoEncoderH264 {
@@ -383,6 +406,7 @@ NSUInteger GetMaxSampleRate(const webrtc::H264ProfileLevelId &profile_level_id) 
   _width = settings.width;
   _height = settings.height;
   _mode = settings.mode;
+  _profile_level_id->level = LevelForFrameSize(_profile_level_id->level, _width, _height);
 
   uint32_t aligned_width = (((_width + 15) >> 4) << 4);
   uint32_t aligned_height = (((_height + 15) >> 4) << 4);
