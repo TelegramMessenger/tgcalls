@@ -1208,6 +1208,7 @@ public:
         }
 
         // The local description gave the sender its simulcast encodings.
+        applySimulcastScale();
         applyScreencastEncodingIfNeeded();
     }
 
@@ -1976,6 +1977,30 @@ public:
             return std::make_pair(0, 0);
         }
         return std::make_pair(stats.input_width, stats.input_height);
+    }
+
+    // Each simulcast layer has half the width and height of the layer above it, as in CustomImpl and as the SFU
+    // expects (180/360/720). AddTransceiver gives its one encoding a scale of 1, the first of our munged SSRCs takes
+    // it over, and with a scale on any encoding WebRTC no longer halves the others itself: every layer would be sent
+    // at the full size of the frame. The in-app screen capture sets its own scales.
+    void applySimulcastScale() {
+        if (_iosInAppScreencast || !_outgoingVideoTransceiver) {
+            return;
+        }
+        auto sender = _outgoingVideoTransceiver->sender();
+        webrtc::RtpParameters parameters = sender->GetParameters();
+        if (parameters.encodings.size() < 2) {
+            return;
+        }
+        double scale = 1.0;
+        for (auto encoding = parameters.encodings.rbegin(); encoding != parameters.encodings.rend(); ++encoding) {
+            encoding->scale_resolution_down_by = scale;
+            scale *= 2.0;
+        }
+        const webrtc::RTCError error = sender->SetParameters(parameters);
+        if (!error.ok()) {
+            RTC_LOG(LS_ERROR) << "GroupRef: Failed to scale the simulcast layers: " << error.message();
+        }
     }
 
     // The in-app screen capture's encodings (iosScreencastLayerParameters for the frame size: top layer
