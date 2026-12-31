@@ -287,6 +287,15 @@ static void tg_h265DecompressionOutputCallback(void* decoder,
   };
   CFDictionaryRef ioSurfaceValue = CreateCFTypeDictionary(nullptr, nullptr, 0);
   int64_t nv12type = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+#if defined(WEBRTC_APP_TDESKTOP)
+  // Telegram Desktop draws calls as limited range, so keep the levels as sent.
+  if (CMFormatDescriptionGetExtension(
+          _videoFormat,
+          kCMFormatDescriptionExtension_FullRangeVideo
+      ) != kCFBooleanTrue) {
+    nv12type = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  }
+#endif
   CFNumberRef pixelFormat =
       CFNumberCreate(nullptr, kCFNumberLongType, &nv12type);
   CFTypeRef values[attributesSize] = {kCFBooleanTrue, ioSurfaceValue,

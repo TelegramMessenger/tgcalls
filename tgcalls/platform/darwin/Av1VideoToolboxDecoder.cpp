@@ -22,12 +22,17 @@ void DecompressionOutput(void *decompressionOutputRefCon, void *sourceFrameRefCo
     context->output(imageBuffer, uint32_t(reinterpret_cast<uintptr_t>(sourceFrameRefCon)));
 }
 
-CFDictionaryRef CreateDestinationAttributes() {
+CFDictionaryRef CreateDestinationAttributes([[maybe_unused]] bool fullRange) {
     CFMutableDictionaryRef attributes =
         CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionaryRef ioSurface = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
                                                    &kCFTypeDictionaryValueCallBacks);
     int32_t pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+#if defined(WEBRTC_APP_TDESKTOP)
+    if (!fullRange) {
+        pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    }
+#endif
     CFNumberRef pixelFormatNumber = CFNumberCreate(nullptr, kCFNumberSInt32Type, &pixelFormat);
     CFDictionarySetValue(attributes, kCVPixelBufferIOSurfacePropertiesKey, ioSurface);
     CFDictionarySetValue(attributes, kCVPixelBufferPixelFormatTypeKey, pixelFormatNumber);
@@ -141,7 +146,7 @@ bool Av1VideoToolboxDecoder::recreateSession(const std::vector<uint8_t> &record,
         return false;
     }
 
-    CFDictionaryRef attributes = CreateDestinationAttributes();
+    CFDictionaryRef attributes = CreateDestinationAttributes(fullRange);
     VTDecompressionOutputCallbackRecord callback = {DecompressionOutput, _context.get()};
     status = VTDecompressionSessionCreate(nullptr, _format, nullptr, attributes, &callback, &_session);
     CFRelease(attributes);

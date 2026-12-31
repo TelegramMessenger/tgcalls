@@ -15,8 +15,8 @@ namespace tgcalls {
 
 // AV1 through VideoToolbox, for chips that decode AV1 in hardware. Takes temporal units as RTP delivers them
 // (low-overhead OBUs), builds the format description from the first sequence header and recreates the session when a
-// later sequence header changes it. Decodes synchronously; the output is full-range NV12, as tgcalls' H.264 and H.265
-// VideoToolbox decoders give.
+// later sequence header changes it. Decodes synchronously; the output is NV12, in the stream's range on Telegram
+// Desktop and in full range elsewhere, as tgcalls' H.264 and H.265 VideoToolbox decoders give.
 class Av1VideoToolboxDecoder {
 public:
     using Output = std::function<void(CVPixelBufferRef pixelBuffer, uint32_t rtpTimestamp)>;
