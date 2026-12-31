@@ -570,10 +570,15 @@ public:
 
 #if TGCALLS_ENABLE_AV1
         // AV1 is offered (and decoded) unless the server's video_av1 is false; this side encodes it only where the
-        // chip gate and video_av1_send allow, and the send pin (applyVideoSendCodecPin) decides what is sent.
+        // chip gate (in a libaom build av1OverrideAllowed) and video_av1_send allow, and the send pin
+        // (applyVideoSendCodecPin) decides what is sent.
         _av1Settings = Av1CallSettingsFromCustomParameters(_customParameters, PlatformInterface::SharedInstance()->canEncodeAv1Realtime());
         if (_av1Settings.offerAv1) {
+#if TGCALLS_AV1_LIBAOM
+            const bool allowAv1Encoding = _av1Settings.sendAv1;
+#else
             const bool allowAv1Encoding = _av1Settings.sendAv1 && _av1Settings.deviceMaySendAv1;
+#endif
             RTC_LOG(LS_INFO) << "InstanceV2ReferenceImpl: AV1 offered, encoding allowed: " << (allowAv1Encoding ? 1 : 0) << " (" << sideName() << ")";
             peerConnectionFactoryDependencies.video_encoder_factory = PlatformInterface::SharedInstance()->makeVideoEncoderFactoryWithAv1(true, allowAv1Encoding);
             peerConnectionFactoryDependencies.video_decoder_factory = PlatformInterface::SharedInstance()->makeVideoDecoderFactoryWithAv1();
@@ -1828,10 +1833,14 @@ public:
         _outgoingVideoTransceiver = nullptr;
 
         auto videoCaptureImpl = GetVideoCaptureAssumingSameThread(videoCapture.get());
+        _videoSendIsScreenCapture = videoCaptureImpl && videoCaptureImpl->isScreenCapture();
+#if TGCALLS_ENABLE_AV1
+        updateAv1EncodingAllowed();
+#endif
         if (videoCaptureImpl) {
             // With kPrivateCallScreenAsVideo a screen capture goes out as the camera does (no
             // separate screencast channel); only its encoding differs, below.
-            const bool isScreenCapture = videoCaptureImpl->isScreenCapture();
+            const bool isScreenCapture = _videoSendIsScreenCapture;
             if (!isScreenCapture || kPrivateCallScreenAsVideo) {
                 _videoCapture = videoCapture;
 
@@ -1893,7 +1902,6 @@ public:
                         if (parameters.encodings.empty()) {
                             parameters.encodings.push_back(webrtc::RtpEncodingParameters());
                         }
-                        _videoSendIsScreenCapture = isScreenCapture;
                         if (isScreenCapture) {
                             const auto screencast = iosScreencastLayerParameters(1)[0];
                             parameters.encodings[0].max_framerate = screencast.maxFramerate;
@@ -1948,6 +1956,7 @@ public:
     // The debug override (setVideoSendCodecOverride) replaces the candidates with every negotiated variant of its
     // codec, in a call with or without AV1.
     void applyVideoSendCodecPin() {
+        updateAv1EncodingAllowed();
         if (!_outgoingVideoTransceiver || (_videoSendCodecOverride.empty() && !_av1Settings.offerAv1)) {
             return;
         }
@@ -1958,8 +1967,8 @@ public:
         }
         const std::vector<webrtc::RtpCodec> available(parameters.codecs.begin(), parameters.codecs.end());
         updateAv1EncoderFallback(available);
-        if (!_videoSendCodecOverride.empty() && _av1EncoderFailed && absl::EqualsIgnoreCase(_videoSendCodecOverride, webrtc::kAv1CodecName)) {
-            RTC_LOG(LS_WARNING) << "InstanceV2ReferenceImpl: video send codec override AV1 ignored: the AV1 encoder failed (" << sideName() << ")";
+        if (!_videoSendCodecOverride.empty() && !av1OverrideAllowed() && absl::EqualsIgnoreCase(_videoSendCodecOverride, webrtc::kAv1CodecName)) {
+            RTC_LOG(LS_WARNING) << "InstanceV2ReferenceImpl: video send codec override AV1 ignored: " << (_av1EncoderFailed ? "the AV1 encoder failed" : "not allowed") << " (" << sideName() << ")";
         } else if (!_videoSendCodecOverride.empty()) {
             const auto candidates = VideoSendCodecOverrideCandidates(available, _videoSendCodecOverride);
             if (candidates.empty()) {
@@ -1992,6 +2001,25 @@ public:
 
     bool av1SendAllowed() const {
         return _av1Settings.sendAv1 && _av1Settings.deviceMaySendAv1 && _av1SendAllowedByPower && !_av1EncoderFailed;
+    }
+
+    bool av1OverrideAllowed() const {
+#if TGCALLS_AV1_LIBAOM
+        return _videoSendIsScreenCapture
+            && absl::EqualsIgnoreCase(_videoSendCodecOverride, webrtc::kAv1CodecName)
+            && _av1Settings.offerAv1
+            && _av1Settings.sendAv1
+            && _av1SendAllowedByPower
+            && !_av1EncoderFailed;
+#else
+        return !_av1EncoderFailed;
+#endif
+    }
+
+    void updateAv1EncodingAllowed() {
+        if (_av1EncoderFallback) {
+            _av1EncoderFallback->setAv1EncodingAllowed(av1OverrideAllowed());
+        }
     }
 
     // What a broken AV1 encoder is replaced by: the first codec the pin would choose without AV1 (H.265, else H.264,
@@ -2043,6 +2071,7 @@ public:
     // keeps WebRTC sending the pinned codec until the next negotiation (webrtc_video_engine.cc, SetRtpSendParameters),
     // and without a pin the next negotiation chooses as it would have.
     void clearVideoSendCodecOverride() {
+        updateAv1EncodingAllowed();
         const auto before = _videoSendCodecBeforeOverride;
         _videoSendCodecBeforeOverride.reset();
         if (!_outgoingVideoTransceiver) {

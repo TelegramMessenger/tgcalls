@@ -8,6 +8,10 @@
 #include "media/base/media_constants.h"
 #include "modules/video_coding/include/video_error_codes.h"
 
+#if TGCALLS_AV1_LIBAOM
+#include "av1/SvtAv1Encoder.h"
+#endif
+
 namespace tgcalls {
 
 namespace {
@@ -133,6 +137,12 @@ public:
     std::unique_ptr<webrtc::VideoEncoder> Create(const webrtc::Environment &env, const webrtc::SdpVideoFormat &format) override {
         const bool isAv1 = IsAv1(format);
         _fallback->noteCreated(isAv1);
+#if TGCALLS_AV1_LIBAOM
+        if (isAv1 && !_fallback->av1EncodingAllowed()) {
+            // Not reported as a failure: that would end AV1 for the rest of the call.
+            return CreateRefusingAv1Encoder();
+        }
+#endif
         std::unique_ptr<webrtc::VideoEncoder> encoder = _inner->Create(env, format);
         if (!isAv1) {
             return encoder;
@@ -163,6 +173,11 @@ void Av1EncoderFallback::setFallbackFormat(std::optional<webrtc::SdpVideoFormat>
     _fallbackFormat = std::move(format);
 }
 
+void Av1EncoderFallback::setAv1EncodingAllowed(bool allowed) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _av1EncodingAllowed = allowed;
+}
+
 void Av1EncoderFallback::reportAv1Failure() {
     if (_onAv1EncoderFailed) {
         _onAv1EncoderFailed();
@@ -172,6 +187,11 @@ void Av1EncoderFallback::reportAv1Failure() {
 std::optional<webrtc::SdpVideoFormat> Av1EncoderFallback::fallbackFormat() const {
     std::lock_guard<std::mutex> lock(_mutex);
     return _fallbackFormat;
+}
+
+bool Av1EncoderFallback::av1EncodingAllowed() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _av1EncodingAllowed;
 }
 
 void Av1EncoderFallback::noteCreated(bool isAv1) {

@@ -12,6 +12,7 @@
 #endif
 
 #if TGCALLS_ENABLE_AV1
+#include "av1/Av1TopLayerFactory.h"
 #include "av1/Av1VideoCodecFactories.h"
 #endif
 
@@ -41,6 +42,16 @@ std::unique_ptr<webrtc::VideoEncoderFactory> DesktopInterface::makeVideoEncoderF
 std::unique_ptr<webrtc::VideoDecoderFactory> DesktopInterface::makeVideoDecoderFactoryWithAv1() {
 	// Composed as on Darwin: a decoder factory listing AV1 bare (dav1d), with the SDP defaults added on top.
 	return WrapDecoderFactoryWithSdpDefaults(WrapDecoderFactoryWithDav1d(makeVideoDecoderFactory()));
+}
+#endif
+
+#if TGCALLS_AV1_LIBAOM
+bool DesktopInterface::canEncodeAv1Realtime() {
+	return true;
+}
+
+std::unique_ptr<webrtc::VideoEncoderFactory> DesktopInterface::makeScreencastVideoEncoderFactoryWithAv1TopLayer(bool preferHardwareEncoding, std::shared_ptr<Av1TopLayerSwitch> av1TopLayer) {
+	return WrapScreencastEncoderFactoryWithAv1TopLayer(makeVideoEncoderFactory(preferHardwareEncoding, true), {}, std::move(av1TopLayer));
 }
 #endif
 

@@ -219,7 +219,7 @@ public:
                 if (av1TopLayer->testAv1Fails()) {
                     av1 = std::make_unique<FailingTopStreamAv1Encoder>();
                 } else {
-                    av1 = CreateSvtAv1Encoder();
+                    av1 = CreateAv1Encoder();
                 }
                 return CreateAv1TopStreamEncoder(std::move(av1), nullptr);
             };
@@ -242,7 +242,7 @@ public:
                 if (av1TopLayer->testAv1Fails()) {
                     av1 = std::make_unique<FailingTopStreamAv1Encoder>();
                 } else {
-                    av1 = CreateSvtAv1Encoder();
+                    av1 = CreateAv1Encoder();
                 }
                 RTC_LOG(LS_INFO) << "Av1TopLayer: the top stream is encoded with AV1";
                 return CreateAv1TopStreamEncoder(std::move(av1), [av1TopLayer]() {

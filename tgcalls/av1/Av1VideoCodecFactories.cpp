@@ -77,7 +77,7 @@ public:
 
     std::unique_ptr<webrtc::VideoEncoder> Create(const webrtc::Environment &env, const webrtc::SdpVideoFormat &format) override {
         if (IsAv1(format)) {
-            return _allowAv1Encoding ? CreateSvtAv1Encoder() : CreateRefusingAv1Encoder();
+            return _allowAv1Encoding ? CreateAv1Encoder() : CreateRefusingAv1Encoder();
         }
         return _inner->Create(env, InnerFormat(_inner->GetSupportedFormats(), format));
     }

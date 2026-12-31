@@ -671,10 +671,20 @@ dav1d at runtime.
   `makeVideoDecoderFactoryWithAv1()` and `canEncodeAv1Realtime()` are non-pure with AV1-free defaults; only the Darwin,
   desktop and fake platforms override them, under `TGCALLS_ENABLE_AV1`. Every other engine, and Android and UWP, keep
   their factories. `DarwinInterface::supportsEncoding(AV1)` stays false.
-- **Decode-only builds** (`TGCALLS_AV1_DECODE_ONLY`, Telegram Desktop: dav1d through `DesktopInterface` on Windows and
-  Linux, Darwin's decoder factory on macOS) have no SVT-AV1: `CreateSvtAv1Encoder()` is the refusing encoder,
-  `canEncodeAv1Realtime()` is false and `video_av1_send_any_device` is ignored. Such a device offers and decodes AV1,
-  in private calls and as a group call viewer, and never sends it.
+- **libaom builds** (`TGCALLS_AV1_LIBAOM`, Telegram Desktop; dav1d through `DesktopInterface` on Windows and Linux,
+  Darwin's decoder factory on macOS) have no SVT-AV1: `CreateAv1Encoder()` gives `av1/LibaomAv1Encoder` (software, one
+  L1T1 stream tuned for screen content). They offer and decode AV1 as every device does, but send it only for a screen
+  share the app asks it for. What differs from the rules below:
+  - `deviceMaySendAv1` stays false and `video_av1_send_any_device` is ignored, so the engine never pins AV1 by itself.
+  - The request is `setVideoSendCodecOverride("AV1")`. `av1OverrideAllowed()` follows it only while the capture is a
+    screen capture, `video_av1` and `video_av1_send` are on, the power input allows AV1 and no AV1 encoder failed in the
+    call. Otherwise the usual pin applies.
+  - The encoder factory lives as long as the call, so `Av1EncoderFallback` carries the same answer to it
+    (`setAv1EncodingAllowed`, set before a capture's track exists). While it is false the factory gives AV1 the refusing
+    encoder: a camera or an unasked share that WebRTC starts on AV1, or falls back to it, moves to another codec. That
+    refusal is not reported as a failure, which would end AV1 for the rest of the call.
+  - `AV1 offered, encoding allowed: 1` in the log says only that a request can be followed.
+  - Group calls: `GroupInstanceReferenceImpl` in Single only ("AV1 in group calls").
 - **AV1 is appended last** (`av1/Av1VideoCodecFactories`), so the codecs before it keep their payload types.
 - **Both AV1 factories, encoder and decoder, list every format with the SDP parser's fmtp defaults**
   (`WithSdpDefaultParameters`, mirroring `BackfillCodecParameters` in `pc/webrtc_sdp.cc`: VP9 `profile-id`, H264
@@ -888,6 +898,12 @@ The rules:
     --av1-screencast --sfu-av1 --video-quality-switch 3000`: about 4 runs in 10 against 0 in 30); the cause was not
     found.
   - Single joins with one layer and no SIM group, as CustomImpl.
+  - A libaom build (Telegram Desktop) sends AV1 on this engine only and in Single only: `isAv1ScreenShare()` takes every
+    `Screencast` connection in that mode, without `iosInAppScreencast`, which would also cap the share at 1 Mpx and
+    change its rate control. Every and Top stay H264 there, and so does CustomImpl, which still wants
+    `iosInAppScreencast`. The app sets `allowAv1ScreencastSending` only where the call isn't encrypted and the main
+    connection's join response lists AV1: the factory, the dropped stream ID extensions and the one layer are settled
+    before the share's own join response.
 - **Temporal layers** (`SvtAv1Encoder`): L1T3 when the encoding asks for it (Every), else L1T1. SVT-AV1 in RTC
   low-delay CBR encodes three temporal layers anyway (`hierarchical_levels` 2, its default there: a mini-GOP of T2, T1,
   T2, T0), and at the RTC presets above M10 (mrp level 0) with one reference per frame, which is WebRTC's L1T3 exactly:

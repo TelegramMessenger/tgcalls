@@ -24,9 +24,12 @@ public:
     // The codec to switch to; none until the first negotiation, and then WebRTC's own choice stands.
     void setFallbackFormat(std::optional<webrtc::SdpVideoFormat> format);
 
+    void setAv1EncodingAllowed(bool allowed);
+
     // For the factory's encoders and selector (WrapEncoderFactoryWithAv1Fallback); any thread.
     void reportAv1Failure();
     std::optional<webrtc::SdpVideoFormat> fallbackFormat() const;
+    bool av1EncodingAllowed() const;
     void noteCreated(bool isAv1);
     bool lastCreatedIsAv1() const;
 
@@ -34,6 +37,7 @@ private:
     std::function<void()> _onAv1EncoderFailed;
     mutable std::mutex _mutex;
     std::optional<webrtc::SdpVideoFormat> _fallbackFormat;
+    bool _av1EncodingAllowed = false;
     bool _lastCreatedIsAv1 = false;
 };
 

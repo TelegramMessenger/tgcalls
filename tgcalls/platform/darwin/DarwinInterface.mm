@@ -109,8 +109,8 @@ std::unique_ptr<webrtc::VideoDecoderFactory> DarwinInterface::makeVideoDecoderFa
 }
 
 bool DarwinInterface::canEncodeAv1Realtime() {
-#if TGCALLS_AV1_DECODE_ONLY
-    return false;
+#if TGCALLS_AV1_LIBAOM
+    return true;
 #else
     return CurrentCpuCanEncodeAv1Realtime();
 #endif
@@ -130,7 +130,11 @@ std::unique_ptr<webrtc::VideoEncoderFactory> DarwinInterface::makeScreencastVide
         return WrapScreencastEncoderFactoryWithAv1TopLayer(makeVideoEncoderFactory(preferHardwareEncoding, true), std::move(platform), std::move(av1TopLayer));
     }
 #endif
+#if TGCALLS_AV1_LIBAOM
+    return WrapScreencastEncoderFactoryWithAv1TopLayer(makeVideoEncoderFactory(preferHardwareEncoding, true), {}, std::move(av1TopLayer));
+#else
     return makeVideoEncoderFactory(preferHardwareEncoding, true);
+#endif
 }
 #endif
 

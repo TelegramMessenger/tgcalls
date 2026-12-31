@@ -1341,9 +1341,13 @@ public:
 
     // A share connection fed by the in-app capture: what may send AV1. Not a main connection that sends the screen as
     // its camera video (the app's debug "screen share as camera", also _iosInAppScreencast here), which CustomImpl never
-    // runs and which keeps its three H264 layers.
+    // runs and which keeps its three H264 layers. A libaom build sends any share connection's screen, in Single only.
     bool isAv1ScreenShare() const {
+#if defined(TGCALLS_AV1_LIBAOM) && TGCALLS_AV1_LIBAOM
+        return _av1ScreencastLayers == GroupAv1ScreencastLayers::Single && _videoContentType == VideoContentType::Screencast;
+#else
         return _iosInAppScreencast && _videoContentType == VideoContentType::Screencast;
+#endif
     }
 
     // What GroupAv1Decision reads that is known before the join: the switch, the mode, the share, encryption, the chip.
