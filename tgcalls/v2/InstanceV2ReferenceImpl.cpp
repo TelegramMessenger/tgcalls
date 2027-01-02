@@ -2275,11 +2275,15 @@ public:
     }
 
     void setAudioInputDevice(std::string id) {
-        SetAudioInputDeviceById(_audioDeviceModule.get(), id);
+        _threads->getWorkerThread()->BlockingCall([&]() {
+            SetAudioInputDeviceById(_audioDeviceModule.get(), id);
+        });
     }
 
     void setAudioOutputDevice(std::string id) {
-        SetAudioOutputDeviceById(_audioDeviceModule.get(), id);
+        _threads->getWorkerThread()->BlockingCall([&]() {
+            SetAudioOutputDeviceById(_audioDeviceModule.get(), id);
+        });
     }
 
     void setIsLowBatteryLevel(bool isLowBatteryLevel) {
